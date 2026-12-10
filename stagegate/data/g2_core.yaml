@@ -1,6 +1,7 @@
 # G2 core checklist — Stage 0 (charter) and Stage 1 (lab + sample), as approved by R&D.
 # item = Check text, criterion = Evidence text. Schema: see g1_core.yaml.
-# Loaded and validated, but NOT injected until G2 is listed in settings.yaml active_core_gates (V2-11).
+# Loaded and validated. Not injected by `inject` (active_core_gates stays [G1]); created per project by
+# `open-gate --gate G2` once G1 is Pass + Accepted (V2-11).
 version: 1
 gate: G2
 items:

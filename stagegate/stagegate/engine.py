@@ -14,6 +14,7 @@ Rules implemented (spec "Classification rules"):
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -454,3 +455,17 @@ def build_checklist(project: dict, sidecar: dict, lib: Library) -> tuple:
 
     items = sorted(bucket.values(), key=lambda i: (i.gate, i.source != "Core template", i.item_id))
     return items, log
+
+
+def build_core_items(project: dict, lib: Library, gate: str) -> list:
+    """One gate's core-template items for `project` (e.g. a Projects record read from Clappia), in
+    template order, routed through the normal build_checklist path whether or not the gate is active.
+    No kickoff rows: flag-rule items are inject's (V2-11 open-gate)."""
+    if gate not in lib.cores:
+        raise TemplateError(f"no core template for {gate}; loaded: {', '.join(sorted(lib.cores))}")
+    pc = project.get("project_code") or ""
+    sidecar = {"project_code": pc, "run_id": f"open-gate-{gate}", "run_date": "-", "rows": []}
+    items, _ = build_checklist(project, sidecar, dataclasses.replace(lib, core=lib.cores[gate]))
+    order = {c["id"]: n for n, c in enumerate(lib.cores[gate])}
+    items = [i for i in items if i.source == "Core template" and i.gate == gate]
+    return sorted(items, key=lambda i: order[i.item_id])

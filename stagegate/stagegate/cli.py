@@ -1,4 +1,5 @@
-"""stagegate CLI — v0.1. `preview` (offline dry run), `inject` (Clappia write), `status` (traffic light)."""
+"""stagegate CLI — v0.1. `preview` (offline dry run), `inject` (Clappia write), `status` (traffic light),
+`open-gate` (open G2 for a project that has passed G1)."""
 import argparse
 import dataclasses
 import json
@@ -66,6 +67,15 @@ def main(argv=None) -> int:
     st.add_argument("--project", help="Project code, e.g. FX-1 (instead of a fixture)")
     st.add_argument("--dry-run", action="store_true", help="Simulate from the fixture; make no API calls at all")
     st.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
+    og = sub.add_parser("open-gate", help="Open G2 for a project that has passed G1: create the G2 core items "
+                        "and Gate Decision from the live Projects record (idempotent)")
+    og.add_argument("--project", required=True, help="Project code, e.g. FX-1")
+    og.add_argument("--gate", required=True, help="Gate to open; only G2 is supported")
+    og.add_argument("--dry-run", action="store_true",
+                    help="READS Clappia (needs the live Projects record) but writes nothing; prints the plan")
+    og.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
+    og.add_argument("--skip-precondition", action="store_true",
+                    help="Open even if G1 is not Pass + Accepted (FX- test projects only)")
     a = p.parse_args(argv)
     if a.cmd == "status" and bool(a.fixture) == bool(a.project):
         st.error("give exactly one of: a fixture path, or --project")
@@ -73,6 +83,10 @@ def main(argv=None) -> int:
         if a.cmd == "status":
             from stagegate.status import run_status
             return run_status(a.fixture, a.project, dry_run=a.dry_run, allow_live=a.allow_live)
+        if a.cmd == "open-gate":
+            from stagegate.opengate import run_open_gate
+            return run_open_gate(a.project, a.gate, dry_run=a.dry_run, allow_live=a.allow_live,
+                                 skip_precondition=a.skip_precondition)
         if a.cmd == "inject":
             from stagegate.inject import run_inject
             return run_inject(a.fixture, dry_run=a.dry_run, allow_live=a.allow_live)

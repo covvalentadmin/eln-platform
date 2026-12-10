@@ -33,11 +33,11 @@ AWAITING = "Ready - awaiting Pass + ownership"
 PROJECT_FIELDS_WRITTEN = ("traffic_light", "open_critical", "open_standard", "unacked_notes", "last_engine_run")
 
 
-def check_system_fields(fields, settings: dict) -> None:
-    """Raise unless every Projects field status would write is in settings.yaml system_fields."""
+def check_system_fields(fields, settings: dict, cmd: str = "status") -> None:
+    """Raise unless every Projects field `cmd` would write is in settings.yaml system_fields."""
     outside = sorted(set(fields) - set(settings.get("system_fields") or ()))
     if outside:
-        raise SettingsError(f"status would write Projects field(s) {outside} that are not in "
+        raise SettingsError(f"{cmd} would write Projects field(s) {outside} that are not in "
                             "settings.yaml system_fields")
 
 
