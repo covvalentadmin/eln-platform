@@ -1,0 +1,96 @@
+{
+  "_expect": "Hazardous: 3 G1 Critical, 1 deferred G2 Critical, 2 G1 Notes, learning raises DF-L2",
+  "project": {
+    "project_code": "FX-5",
+    "product": "Synthetic fluoroaromatic (Balz-Schiemann)",
+    "cas_number": "0000-02-2",
+    "specification": "Purity >= 99.0% HPLC; single impurity <= 0.10%",
+    "volume": "2 MT/yr",
+    "timeline": "Q3 2027",
+    "target_price_usd_kg": 85,
+    "end_use": "API intermediate",
+    "target_market": "US",
+    "destination": "Newark, US",
+    "incoterms": "CIF",
+    "transit_temperature": "Ambient",
+    "bd_poc_email": "sales.crams@covvalent.com",
+    "rd_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "founder_approver_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "csio_approver_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "customer": "Test Customer GmbH",
+    "formula_mw": "C8H7FO2, 154.1",
+    "stages_in_scope": ["Stage 1 – Lab and sample", "Stage 2 – Pilot"],
+    "baseline_route": "Test route",
+    "sponsor_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "project_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "objectives": "Test objective",
+    "out_of_scope": "Stage 3",
+    "gmp_status": "Non-GMP",
+    "regulatory_note": "Test note",
+    "spec_document_link": "https://example.com/spec.pdf",
+    "method_status": "To be agreed",
+    "assumptions": "Yield 62%",
+    "target_rmc_usd_kg": 42.5,
+    "deliverables": "50 g sample",
+    "stage_timeline": "12 weeks",
+    "analytical_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "process_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "procurement_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "pilot_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "rd_chemists": "aqeedat.kaur.sandhu@covvalent.com"
+  },
+  "sidecar": {
+    "project_code": "FX-5",
+    "run_id": "FX-2-run1",
+    "run_date": "2026-11-13",
+    "rows": [
+      {
+        "stage": "R&D",
+        "risk": "Live process patent on diazotisation route",
+        "score": 4,
+        "confidence": "High",
+        "evidence": "US patent family",
+        "rule_id": "DF-R2"
+      },
+      {
+        "stage": "Regulatory",
+        "risk": "Reagent is an EU drug precursor (Cat 3)",
+        "score": 4,
+        "confidence": "High",
+        "evidence": "EU 273/2004 annex",
+        "rule_id": "DF-G1"
+      },
+      {
+        "stage": "R&D",
+        "risk": "Aryl amine mutagenic alert; API intermediate end use",
+        "score": 4,
+        "confidence": "Medium",
+        "evidence": "ICH M7 alert",
+        "learning_id": "R-003"
+      },
+      {
+        "stage": "Scaleup",
+        "risk": "HBF4 / HF in wetted parts vs standard MOC",
+        "score": 3,
+        "confidence": "Medium",
+        "evidence": "Route reagent list"
+      },
+      {
+        "stage": "Logistics",
+        "risk": "Air-only above 1 MT for DG class",
+        "score": 3,
+        "confidence": "Medium",
+        "evidence": "IATA DGR",
+        "learning_id": "LOG-002",
+        "learning_match": true
+      }
+    ],
+    "mandatory": [
+      {
+        "rule_id": "DF-L7",
+        "breach": false,
+        "detail": "US importer requires TSCA certification"
+      }
+    ]
+  }
+}
