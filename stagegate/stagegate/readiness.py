@@ -3,7 +3,9 @@
 Input: Gate Items records as dicts with Clappia field names
 (gate, item_id, item_class, hard_stop, item_status, superseded).
 
-Red   : any open hard stop (any gate), or any Critical at this gate undecided or rejected
+Only this gate's items count (V2-12): a hard stop counts only at its own gate, so an open G2 hard stop
+(e.g. L-8) never turns G1 Red.
+Red   : any open hard stop at this gate, or any Critical at this gate undecided or rejected
 Amber : all Criticals decided; Standard items or Notes still open
 Ready : everything closed -> Pass selectable; Green only after receiver accepts ownership
 
@@ -14,6 +16,7 @@ no N/A. Closed items never appear in blockers.
 from __future__ import annotations
 
 NOT_APPLICABLE = "Not applicable"
+PRE_EXPERIMENT = "Before first experiment"  # engine.CHECKPOINT_LABELS["pre_experiment"]
 CLOSED = {
     "Standard": {"Done", NOT_APPLICABLE},
     "Critical": {"Approve", "Approve with conditions", NOT_APPLICABLE},
@@ -25,10 +28,22 @@ def is_closed(rec: dict) -> bool:
     return rec.get("item_status") in CLOSED.get(rec.get("item_class"), set())
 
 
+def experiments_may_start(records: list, gate: str = "G2") -> str:
+    """Projects checkpoint_status (V2-12): "Yes" when every live item at `gate` whose "Must close before"
+    is "Before first experiment" is closed, else "No — open: <codes>". With no such items at all
+    (gate not opened yet) the answer is No, never a vacuous Yes."""
+    pre = [r for r in records if r.get("superseded") != "Yes" and r.get("gate") == gate
+           and r.get("checkpoint") == PRE_EXPERIMENT]
+    if not pre:
+        return f"No — no {gate} items before first experiment found"
+    open_ = sorted(r["item_id"] for r in pre if not is_closed(r))
+    return "Yes" if not open_ else "No — open: " + ", ".join(open_)
+
+
 def evaluate(records: list, gate: str) -> dict:
     live = [r for r in records if r.get("superseded") != "Yes"]
-    hard_open = [r for r in live if r.get("hard_stop") == "Yes" and not is_closed(r)]
     at_gate = [r for r in live if r.get("gate") == gate]
+    hard_open = [r for r in at_gate if r.get("hard_stop") == "Yes" and not is_closed(r)]
     crit = [r for r in at_gate if r["item_class"] == "Critical" and not is_closed(r)]
     std = [r for r in at_gate if r["item_class"] == "Standard" and not is_closed(r)]
     notes = [r for r in at_gate if r["item_class"] == "Note" and not is_closed(r)]

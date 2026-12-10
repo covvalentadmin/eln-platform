@@ -215,7 +215,8 @@ def test_status_writes_only_system_fields():
     assert run_status(project="FX-1", env=dict(ENV), out=out,
                       client_factory=lambda cfg: ClappiaClient(cfg, transport=fake)) == EXIT_OK
     (edit,) = pm_edits(fake)
-    assert set(edit["data"]) <= set(SYSTEM) and set(edit["data"]) == set(PROJECT_FIELDS_WRITTEN)
+    # at G1: everything status may write except checkpoint_status (G2 only, V2-12)
+    assert set(edit["data"]) <= set(SYSTEM) and set(edit["data"]) == set(PROJECT_FIELDS_WRITTEN) - {"checkpoint_status"}
     for f in PEOPLE:  # people fields untouched
         assert fake.apps["PM"][0]["submissionFieldValues"][f] == wrap("PM", FX1["project"])[f]
 

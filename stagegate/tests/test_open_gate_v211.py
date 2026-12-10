@@ -282,6 +282,20 @@ def test_dry_run_reads_only_and_prints_plan():
     assert "summary (DRY RUN, read only, nothing written): would create=18, would update=1, skipped=0" in out
 
 
+def test_dry_run_two_g2_decisions_error_and_current_stage_not_changed():
+    """V2-12 step 0: the dry run applies the duplicate-Decision rule as the live run does."""
+    fake = FakeClappia()
+    seed_project(fake)
+    for _ in range(2):
+        fake.seed("GD", {"project_code": "FX-1", "gate": "G2", "receiving_poc_email": A})
+    code, out = run(fake, dry_run=True)
+    assert code == EXIT_ERRORS and writes(fake) == []
+    assert "  error        Gate Decision FX-1|G2  -- 2 G2 Gate Decisions; fix duplicates by hand" in out
+    assert ("  skipped      Project Master FX-1  -- current_stage not changed: 1 earlier write error(s); "
+            "re-run open-gate") in out and "  would update " not in out
+    assert "summary (DRY RUN, read only, nothing written): would create=17, would update=0, skipped=1, error=1" in out
+
+
 def test_dry_run_still_enforces_precondition():
     fake = FakeClappia()
     seed_project(fake, decision={"gate_decision": "Hold", "ownership_accepted": "Accepted"})

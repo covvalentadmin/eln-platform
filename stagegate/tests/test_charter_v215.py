@@ -205,10 +205,10 @@ def test_blockers_exclude_not_applicable_items():
 
 
 # ---------------------------------------------------------------- 4. checkpoint_status is a system field
-def test_checkpoint_status_is_system_not_written_by_status_yet():
+def test_checkpoint_status_is_system_and_written_by_status():
     from stagegate.status import PROJECT_FIELDS_WRITTEN
     assert "checkpoint_status" in LIB.settings["system_fields"]
-    assert "checkpoint_status" not in PROJECT_FIELDS_WRITTEN  # V2-12
+    assert "checkpoint_status" in PROJECT_FIELDS_WRITTEN  # V2-12: "Experiments may start", at G2 only
 
 
 # ---------------------------------------------------------------- 5. clean CLI errors

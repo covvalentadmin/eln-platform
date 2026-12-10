@@ -62,11 +62,13 @@ def main(argv=None) -> int:
     ij.add_argument("fixture")
     ij.add_argument("--dry-run", action="store_true", help="Show the plan; make no API calls at all")
     ij.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
-    st = sub.add_parser("status", help="Compute the G1 traffic light from Clappia and write it back")
+    st = sub.add_parser("status", help="Compute a gate's traffic light from Clappia and write it back")
     st.add_argument("fixture", nargs="?", help="Fixture JSON (project_code is read from it)")
     st.add_argument("--project", help="Project code, e.g. FX-1 (instead of a fixture)")
     st.add_argument("--dry-run", action="store_true", help="Simulate from the fixture; make no API calls at all")
     st.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
+    st.add_argument("--gate", help="With --project: evaluate G1 or G2 (default: the project's current_stage; "
+                    "empty means G1). A fixture is always G1")
     og = sub.add_parser("open-gate", help="Open G2 for a project that has passed G1: create the G2 core items "
                         "and Gate Decision from the live Projects record (idempotent)")
     og.add_argument("--project", required=True, help="Project code, e.g. FX-1")
@@ -82,7 +84,7 @@ def main(argv=None) -> int:
     try:
         if a.cmd == "status":
             from stagegate.status import run_status
-            return run_status(a.fixture, a.project, dry_run=a.dry_run, allow_live=a.allow_live)
+            return run_status(a.fixture, a.project, dry_run=a.dry_run, allow_live=a.allow_live, gate=a.gate)
         if a.cmd == "open-gate":
             from stagegate.opengate import run_open_gate
             return run_open_gate(a.project, a.gate, dry_run=a.dry_run, allow_live=a.allow_live,

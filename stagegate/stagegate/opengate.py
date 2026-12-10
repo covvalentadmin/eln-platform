@@ -57,7 +57,8 @@ def precondition_problems(decisions: list, previous: str, pc: str) -> list:
 def _render(rows, out, dry_run: bool):
     for s, t, d in rows:
         print(f"  {s:12} {t}" + (f"  -- {d}" if d else ""), file=out)
-    keys = ["would create", "would update", "skipped"] if dry_run else ["created", "updated", "skipped", "error"]
+    keys = (["would create", "would update", "skipped", "error"] if dry_run
+            else ["created", "updated", "skipped", "error"])
     totals = ", ".join(f"{k}={sum(1 for s, _, _ in rows if s == k)}" for k in keys)
     print(f"\nsummary{' (DRY RUN, read only, nothing written)' if dry_run else ''}: {totals}", file=out)
 
@@ -176,11 +177,12 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
             rows.append(("error", target, str(ex)))
 
     # 5c. Projects record: current_stage only, only if it differs, and only if every earlier write succeeded
-    #     (the stage must never say G2 while its items or Decision are incomplete).
+    #     (the stage must never say G2 while its items or Decision are incomplete). The dry run applies the
+    #     same rule: its only possible error is a duplicate Decision found by the reads.
     target = f"Project Master {pc}"
     diff = _changed(pm, to_payload({"current_stage": spec["current_stage"]}, sel_pm))
     earlier_errors = sum(1 for s, _, _ in rows if s == "error")
-    if earlier_errors and not dry_run:
+    if earlier_errors:
         rows.append(("skipped", target, f"current_stage not changed: {earlier_errors} earlier write error(s); "
                                          "re-run open-gate"))
     elif not diff:

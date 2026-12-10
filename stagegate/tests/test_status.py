@@ -89,8 +89,8 @@ def test_all_closed_pass_and_accepted_is_green():
     code, out = run(fake)
     assert code == EXIT_OK and "status FX-1 G1: Green" in out
     assert edit_for(fake, "PM")["traffic_light"] == ["Green"]
-    gd = edit_for(fake, "GD")
-    assert gd["gate_ready"] == ["Yes"] and gd["blockers"] == "None"
+    assert edit_for(fake, "GD") is None  # V2-12: a passed gate's Decision is frozen, not written
+    assert "frozen (Pass + Accepted), not written" in out
 
 
 @pytest.mark.parametrize("decision", [None, {"gate_decision": "Pass"}, {"ownership_accepted": "Accepted"},
