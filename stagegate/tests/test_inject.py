@@ -16,6 +16,9 @@ from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, run_inject, to_
 FX = Path(__file__).resolve().parent.parent / "fixtures"
 _SEL = load_library().settings["select_fields"]
 SELECT = {"PM": set(_SEL["project_master"]), "GI": set(_SEL["gate_items"]), "GD": set(_SEL["gate_decision"])}
+_MULTI = load_library().settings.get("multi_select_fields") or {}
+MULTI = {"PM": set(_MULTI.get("project_master") or ()), "GI": set(_MULTI.get("gate_items") or ()),
+         "GD": set(_MULTI.get("gate_decision") or ())}
 KEY = "sk-test-SECRET-123"
 ENV = {"SG_ENABLED": "true", "CLAPPIA_API_KEY": KEY, "CLAPPIA_USER_EMAIL": "bot@example.com",
        "CLAPPIA_WORKPLACE_ID": "WP1", "SG_APP_PROJECT_MASTER": "PM", "SG_APP_GATE_ITEMS": "GI",
@@ -31,7 +34,9 @@ def wrap(app, data):
 
 class FakeClappia:
     """In-memory stand-in for the three endpoints, honouring EQ filters and pagination.
-    Like real Clappia: rejects non-list Select values on write; stores and returns them as lists."""
+    Like real Clappia: rejects non-list Select values on write; stores them as lists and returns Select
+    values as lists, except multi-select fields (MULTI), which read back as ONE comma-joined string in a
+    one-item list (["a, b"]) although written and stored as ["a", "b"] (V2-16)."""
 
     def __init__(self, page_size=None, ignore_filters=False, ignore_select_filters=False):
         self.apps = {}
@@ -59,6 +64,13 @@ class FakeClappia:
                 raise ClappiaError(f"HTTP 400: Error in value {v!r} for field {k!r}: value should be a string")
             if v == "":
                 raise ClappiaError(f"HTTP 400: Error in value '' for field {k!r}: empty value")
+
+    @staticmethod
+    def _as_read(app, rec):
+        """A stored record as getSubmissions returns it: multi-select lists joined into one string."""
+        vals = {k: [", ".join(str(x) for x in v)] if k in MULTI.get(app, ()) and isinstance(v, list) else v
+                for k, v in rec["submissionFieldValues"].items()}
+        return {**rec, "submissionFieldValues": vals}
 
     @staticmethod
     def _matches(stored, value):
@@ -99,7 +111,7 @@ class FakeClappia:
             if body.get("lastSubmissionId"):
                 ids = [r["submissionId"] for r in hits]
                 hits = hits[ids.index(body["lastSubmissionId"]) + 1:]
-            page = hits[: self.page_size or body["pageSize"]]
+            page = [self._as_read(body["appId"], r) for r in hits[: self.page_size or body["pageSize"]]]
             return {"submissions": page, "metadata": {"count": len(page)},
                     "lastSubmissionId": page[-1]["submissionId"] if page else None}
         raise AssertionError(path)

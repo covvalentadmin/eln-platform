@@ -70,6 +70,31 @@ def validate_projects_fields(settings: dict) -> None:
         raise SettingsError("\n".join(errs))
 
 
+def validate_multi_select_fields(settings: dict) -> None:
+    """multi_select_fields (V2-16): optional {app: [field, ...]}; every field must also be in
+    select_fields for the same app."""
+    multi = settings.get("multi_select_fields")
+    if multi is None:
+        return
+    if not isinstance(multi, dict):
+        raise SettingsError("settings.yaml: key 'multi_select_fields': must be a mapping of app -> list of fields")
+    sel = settings.get("select_fields") or {}
+    errs = []
+    for app, fields in multi.items():
+        if not isinstance(fields, list) or not all(isinstance(f, str) and f for f in fields):
+            errs.append(f"settings.yaml: key 'multi_select_fields.{app}': required list of field names")
+            continue
+        missing = [f for f in fields if f not in (sel.get(app) or ())]
+        if missing:
+            errs.append(f"settings.yaml: multi_select_fields.{app}: not in select_fields.{app}: {missing}")
+    if errs:
+        raise SettingsError("\n".join(errs))
+
+
+def multi_select_fields(settings: dict, app: str) -> frozenset:
+    return frozenset((settings.get("multi_select_fields") or {}).get(app) or ())
+
+
 # ---------------------------------------------------------------- library
 @dataclass(frozen=True)
 class Library:
@@ -162,6 +187,7 @@ def load_library(data_dir: Path = DATA_DIR) -> Library:
 
     settings = y("settings.yaml")
     validate_projects_fields(settings)
+    validate_multi_select_fields(settings)
     cores = load_core_templates(data_dir, settings)
     active = settings.get("active_core_gates", ["G1"])
     unknown = [g for g in active if g not in cores]

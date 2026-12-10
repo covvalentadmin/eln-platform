@@ -168,9 +168,24 @@ def norm_value(value) -> str:
     return str(value)
 
 
-def same_value(stored, wanted) -> bool:
-    """Does a Clappia value equal a payload value? Lists (multi-select) compare as multisets, so the same
-    options in a different order are equal; a single value equals a one-item list; else norm_value()."""
+def split_multi(value) -> list:
+    """Options of a multi-select value, however Clappia returns it: a list of strings, each of which may
+    be several options joined with "," (Clappia reads ["a, b"]), or a bare string. Parts are stripped,
+    empties dropped, lists flattened."""
+    if value is None:
+        return []
+    parts = value if isinstance(value, list) else [value]
+    return [p.strip() for x in parts for p in str(x).split(",") if p.strip()]
+
+
+def same_value(stored, wanted, multi: bool = False) -> bool:
+    """Does a Clappia value equal a payload value?
+    multi=True (a multi_select_fields field): both sides split with split_multi() and compared as multisets.
+    Otherwise lists compare as multisets, so the same options in a different order are equal; a single
+    value equals a one-item list; else norm_value()."""
+    if multi:
+        return sorted(split_multi(stored)) == sorted(split_multi(wanted))
+
     def as_list(v):
         if isinstance(v, list):
             return sorted(str(x) for x in v)

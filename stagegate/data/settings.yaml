@@ -68,3 +68,9 @@ select_fields:
   gate_items: [gate, source, item_class, hard_stop, ticked, decision, note_category, ack_decision, superseded,
                checkpoint]
   gate_decision: [gate, gate_ready, gate_decision, ownership_accepted]
+# Multi-select fields per app (V2-16). Written as a list, but Clappia reads them back as ONE comma-joined
+# string in a one-item list (["Stage 1 – Lab and sample, Stage 2 – Pilot"]); comparisons split on ","
+# and ignore order. Validated on load: each must also be in select_fields for that app. Option labels
+# of these fields must not contain a comma.
+multi_select_fields:
+  project_master: [stages_in_scope]

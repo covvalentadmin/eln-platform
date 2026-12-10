@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 from stagegate.clappia import (DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config, fv, load_dotenv,
                                same_value)
-from stagegate.engine import build_checklist, load_library, routing_fields
+from stagegate.engine import build_checklist, load_library, multi_select_fields, routing_fields
 from stagegate.pilot import planned_violations, refuse
 
 TEST_PREFIX = "FX-"
@@ -65,10 +65,12 @@ def gate_decision_record(project: dict) -> dict:
             "receiving_poc_email": project.get("rd_lead_email", "")}
 
 
-def _changed(existing: dict, wanted: dict) -> dict:
+def _changed(existing: dict, wanted: dict, multi_fields=()) -> dict:
     """Fields of `wanted` (payload form) that differ from `existing` (raw or fv()-normalised Clappia
-    values). Multi-select lists compare order-insensitively (clappia.same_value)."""
-    return {k: v for k, v in wanted.items() if not same_value(existing.get(k), v)}
+    values). Lists compare order-insensitively; fields in `multi_fields` (settings multi_select_fields)
+    are also split on "," as Clappia reads them back (clappia.same_value multi=True)."""
+    multi = set(multi_fields or ())
+    return {k: v for k, v in wanted.items() if not same_value(existing.get(k), v, multi=k in multi)}
 
 
 def to_payload(data: dict, select_fields) -> dict:
@@ -177,7 +179,8 @@ def run_inject(fixture: str, dry_run: bool = False, allow_live: bool = False,
             sid = found[0].get("submissionId", "")
             # Compared in payload form, so values the fixture leaves empty are never reported; against the
             # raw record, so a multi-select with the same options in another order is not a difference.
-            kept = list(_changed(found[0].get("submissionFieldValues") or {}, pm_payload))
+            kept = list(_changed(found[0].get("submissionFieldValues") or {}, pm_payload,
+                                 multi_select_fields(lib.settings, "project_master")))
             summ.add("skipped", f"Project Master {pc}",
                      f"{sid} unchanged" if not kept else f"{sid} exists; Clappia values kept, nothing sent")
             for f in kept:
