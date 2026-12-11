@@ -1,11 +1,15 @@
 """stagegate CLI — v0.1. `preview` (offline dry run), `inject` (Clappia write), `status` (traffic light),
-`open-gate` (open G2 for a project that has passed G1)."""
+`open-gate` (open G2 for a project that has passed G1), `seed-fx` (crams test data only).
+
+--profile (V3): `test` (default) = the SG-TEST apps, unchanged; `crams` = the live CRAMS apps
+(stagegate/profiles.py), always with --project, never with a fixture."""
 import argparse
 import dataclasses
 import json
 import sys
 
 from stagegate.engine import SettingsError, TemplateError, build_checklist, load_library
+from stagegate.profiles import DEFAULT_PROFILE, PROFILES
 
 
 def preview_core_gate(path: str, gate: str) -> int:
@@ -58,10 +62,13 @@ def main(argv=None) -> int:
     pv.add_argument("fixture")
     pv.add_argument("--core-gate", metavar="GATE",
                     help="List only this gate's core-template items (e.g. G2), even if the gate is not active")
-    ij = sub.add_parser("inject", help="Write a fixture's G1 checklist to the SG-TEST Clappia apps (idempotent)")
-    ij.add_argument("fixture")
+    ij = sub.add_parser("inject", help="Write a G1 checklist to Clappia (idempotent): test profile from a fixture, "
+                        "crams profile from the live Project Tracker record (--project)")
+    ij.add_argument("fixture", nargs="?", help="Fixture JSON (test profile only)")
+    ij.add_argument("--project", help="Project code (crams profile only), e.g. O459E6")
     ij.add_argument("--dry-run", action="store_true", help="Show the plan; make no API calls at all")
-    ij.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
+    ij.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX- "
+                    "(crams: codes not in SG_TEST_CODES)")
     st = sub.add_parser("status", help="Compute a gate's traffic light from Clappia and write it back")
     st.add_argument("fixture", nargs="?", help="Fixture JSON (project_code is read from it)")
     st.add_argument("--project", help="Project code, e.g. FX-1 (instead of a fixture)")
@@ -78,10 +85,34 @@ def main(argv=None) -> int:
     og.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
     og.add_argument("--skip-precondition", action="store_true",
                     help="Open even if G1 is not Pass + Accepted (FX- test projects only)")
+    sf = sub.add_parser("seed-fx", help="TEST ONLY (crams): fill a SG_TEST_CODES project's Project Tracker roles, "
+                        "charter and kickoff risks, and create its Lab Scale record")
+    sf.add_argument("fixture")
+    sf.add_argument("--dry-run", action="store_true", help="READS Clappia but writes nothing; prints the plan")
+    for sp in (ij, st, og, sf):
+        sp.add_argument("--profile", choices=PROFILES, default=DEFAULT_PROFILE,
+                        help="App set: test = SG-TEST apps (default), crams = live CRAMS apps")
     a = p.parse_args(argv)
-    if a.cmd == "status" and bool(a.fixture) == bool(a.project):
+    crams = getattr(a, "profile", DEFAULT_PROFILE) == "crams"
+    if a.cmd == "seed-fx" and not crams:
+        sf.error("seed-fx is for the crams profile only: pass --profile crams")
+    if a.cmd in ("inject", "status") and crams and (a.fixture or not a.project):
+        (ij if a.cmd == "inject" else st).error("the crams profile takes --project, never a fixture")
+    if a.cmd == "inject" and not crams and (a.project or not a.fixture):
+        ij.error("the test profile takes a fixture path, not --project")
+    if a.cmd == "status" and not crams and bool(a.fixture) == bool(a.project):
         st.error("give exactly one of: a fixture path, or --project")
     try:
+        if crams:
+            from stagegate import crams as cr
+            if a.cmd == "inject":
+                return cr.run_inject(a.project, dry_run=a.dry_run, allow_live=a.allow_live)
+            if a.cmd == "status":
+                return cr.run_status(a.project, gate=a.gate, dry_run=a.dry_run, allow_live=a.allow_live)
+            if a.cmd == "open-gate":
+                return cr.run_open_gate(a.project, a.gate, dry_run=a.dry_run, allow_live=a.allow_live,
+                                        skip_precondition=a.skip_precondition)
+            return cr.run_seed_fx(a.fixture, dry_run=a.dry_run)
         if a.cmd == "status":
             from stagegate.status import run_status
             return run_status(a.fixture, a.project, dry_run=a.dry_run, allow_live=a.allow_live, gate=a.gate)

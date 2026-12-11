@@ -66,6 +66,7 @@ class Config:
     app_gate_decision: str = "SGT087528"
     enabled: bool = False
     timeout: float = 30.0
+    test_codes: str = ""  # SG_TEST_CODES (V3 crams profile): comma-separated exact project codes
 
     @classmethod
     def from_env(cls, env: Optional[Mapping] = None) -> "Config":
@@ -81,6 +82,7 @@ class Config:
             app_gate_decision=g("SG_APP_GATE_DECISION", cls.app_gate_decision),
             enabled=g("SG_ENABLED").lower() == "true",
             timeout=float(g("CLAPPIA_TIMEOUT", "30")),
+            test_codes=g("SG_TEST_CODES"),
         )
 
     def missing_for_live(self) -> list:

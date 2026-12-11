@@ -31,6 +31,14 @@ def _violations(entries, settings) -> list:
             for where, fld, value in entries for a in addresses(value) if a.lower() not in ok]
 
 
+def entry_violations(entries, settings: dict) -> list:
+    """V3 (crams): explicit (where, field, value) entries, e.g. the 11 Project Tracker role fields plus every
+    item owner/approver. Client contact fields are never passed in."""
+    if not enforced(settings):
+        return []
+    return _violations(entries, settings)
+
+
 def planned_violations(pc: str, project_fields: dict, items: list, decision: dict, gate: str,
                        settings: dict) -> list:
     """Emails an inject run would write, from the fixture (no API call needed)."""

@@ -30,6 +30,35 @@ python -m stagegate.cli inject fixtures/FX-1.json --dry-run   # no API calls at 
 A live run needs `CLAPPIA_API_KEY` and `CLAPPIA_USER_EMAIL` in `.env`. Re-runs are safe: Gate Items
 are matched on `idempotency_key`, and the Gate Decision on `project_code` + `gate`.
 
+## Profiles (V3)
+
+`--profile test` (default) is everything above: the SG-TEST apps from `.env`, fixtures FX-1..FX-5, unchanged.
+`--profile crams` runs against the live CRAMS apps (workplace COV908887); apps, field maps and the hard-coded
+write allowlists are in `stagegate/profiles.py`, the commands in `stagegate/crams.py`.
+
+| Role | App | Script writes |
+|---|---|---|
+| Projects record | Project Tracker PRO634792 | sg_current_gate, traffic_light, open_critical, open_standard, unacked_notes, sg_blockers, checkpoint_status, sg_g1_ready, sg_g2_ready, sg_cleared_stage, last_engine_run |
+| Checklist items | Stage-Gate Checklist STA077565 | creates items (same fields and idempotency key as SG-TEST Gate Items) |
+| G1 hand-over + G2 checks | 3. Lab Scale Development VEN417614 | sg_enabled, checkpoint_status, sg_l8_ok |
+| Status category guard | 1. Project Query PRO348491 | sg_enabled, sg_cleared_stage |
+
+```
+python -m stagegate.cli seed-fx fixtures\FX-6.json --profile crams          # TEST ONLY, SG_TEST_CODES only
+python -m stagegate.cli inject --project O459E6 --profile crams
+python -m stagegate.cli status --project O459E6 --profile crams
+python -m stagegate.cli open-gate --project O459E6 --gate G2 --profile crams
+```
+crams always takes `--project` (Clappia is the source of truth; no fixture). `--dry-run` reads but writes nothing.
+Guards: `SG_ENABLED=true`; the code must be in `SG_TEST_CODES` unless `--allow-live` (refused before any API
+call); the Project Tracker record must have sg_enabled = Yes; pilot allowlist on the 11 role fields and every item
+owner/approver. Never creates or deletes Project Tracker / Lab Scale / Project Query records (seed-fx's one Lab
+Scale create excepted), never writes end_applic_1, Project Tracker sg_enabled or any Send to / Send for field.
+Kickoff risks come from the Project Tracker repeating section (`stagegate/risks.py`); the row's stage is the
+rule's `stage` in `data/flag_rules_g1.yaml`, unknown rules are skipped and reported.
+G1 Green = all G1 items closed + send_to_rd = Yes + Lab Scale ownership_accepted = Accepted;
+G2 Green = all G2 items closed + send_to_pilot = Yes. sg_cleared_stage never moves backwards.
+
 ## Classification (spec)
 | Input | Class | Gate |
 |---|---|---|
