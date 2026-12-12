@@ -44,6 +44,9 @@ RISK_MAX_COPIES = 30
 # (Verified on O459E6, 2026-12-11.)
 RISK_SELECT_FIELDS = frozenset({"risk_score", "risk_confidence"})
 PT_SEND = {"G1": "send_to_rd", "G2": "send_to_pilot"}   # read only: the people's gate decision
+# Read only (V3.1). The live PT edit workflow resets the Send toggle to "No" after it fires and fills this marker
+# (task_for_r_1 = "Sample to be initiated"), so a filled marker also means the gate was decided.
+PT_MARKER = {"G1": "task_for_r_1", "G2": "task_for_p"}
 PT_QUERY_LINK = "@get_data_f"                           # Project Query submission ID
 PT_GATE, PT_CLEARED = "sg_current_gate", "sg_cleared_stage"
 GATE_LABELS = {"G1": "G1 Proposal", "G2": "G2 Sample"}

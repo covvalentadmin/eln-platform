@@ -10,8 +10,13 @@ exactly one and has sg_enabled = Yes; the pilot allowlist covers the 11 role fie
 owner/approver.
 
 Gates:
-  G1 Green: every G1 item closed + send_to_rd = Yes + Lab Scale ownership_accepted = Accepted
-  G2 Green: every G2 item closed + send_to_pilot = Yes
+  G1 Green: every G1 item closed + G1 decided + Lab Scale ownership_accepted = Accepted
+  G2 Green: every G2 item closed + G2 decided
+  Decided (V3.1): the Send toggle reads Yes, OR its workflow marker is filled. The live PT edit workflow
+  resets send_to_rd / send_to_pilot to "No" after it fires and fills task_for_r_1 / task_for_p, so the
+  marker is the lasting trace. Both are read only.
+  A Critical item counts as closed only when signed (V3.1): Approve / Approve with conditions needs
+  approver_signature; Not applicable needs na_reason (the API accepts decisions without either).
   A gate whose stage is already cleared (sg_cleared_stage) stays Green; sg_cleared_stage never moves back.
 --dry-run READS Clappia (it needs the live records) but writes nothing.
 """
@@ -33,10 +38,10 @@ from stagegate.pilot import entry_violations, refuse
 from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, L8_ITEM, L8_OK_STATUSES, LAB_SCALE,
                                 LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, MULTI_SELECT, PQ_CATEGORY,
                                 PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED, PT_GATE,
-                                PT_KEY, PT_KEY_FALLBACK, PT_QUERY_LINK, PT_RISK_FIELDS, PT_ROLE_FIELDS, PT_SEND,
-                                PT_SWITCH, READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS, SELECT_FIELDS,
-                                STAGE_RANK, GuardedWriter, WriteRefused, changed, crams_settings, next_cleared,
-                                parse_test_codes, rfv, stage_rank, value)
+                                PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_QUERY_LINK, PT_RISK_FIELDS, PT_ROLE_FIELDS,
+                                PT_SEND, PT_SWITCH, READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS,
+                                SELECT_FIELDS, STAGE_RANK, GuardedWriter, WriteRefused, changed, crams_settings,
+                                next_cleared, parse_test_codes, rfv, stage_rank, value)
 from stagegate.readiness import evaluate, experiments_may_start
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
 from stagegate.status import utc_stamp
@@ -45,6 +50,11 @@ END_APP_FIELD = "end_applic_1"
 G1_NOT_CLEARED = "No — G1 not cleared"
 G2_NOT_OPENED = "No — G2 not opened"
 PASSED_BLOCKERS = "None - gate passed"
+# V3.1: (toggle, workflow marker) per gate; decided if toggle == "Yes" or marker non-empty. Read only.
+PT_DECIDED = {g: (PT_SEND[g], PT_MARKER[g]) for g in PT_SEND}
+DECISION_LABEL = {"G1": "Send to R&D", "G2": "Send to pilot"}
+OWNERSHIP_LABEL = "Lab Scale ownership"
+APPROVED = ("Approve", "Approve with conditions")
 SUPPORTED_OPEN = {"G2": {"previous": "G1"}}
 
 
@@ -229,8 +239,12 @@ class State:
             return False
         return evaluate(self.records, gate)["gate_ready"] == "Yes"
 
+    def decided(self, gate: str) -> bool:
+        toggle, marker = PT_DECIDED[gate]
+        return self.pm.get(toggle, "") == "Yes" or bool(self.pm.get(marker, "").strip())
+
     def green_now(self, gate: str) -> bool:
-        ok = self.items_closed(gate) and self.pm.get(PT_SEND[gate], "") == "Yes"
+        ok = self.items_closed(gate) and self.decided(gate)
         if gate == "G1":
             ok = ok and self.ownership() == "Accepted"
         return ok
@@ -242,15 +256,39 @@ class State:
         """Green now, or its stage already cleared (a passed gate stays passed)."""
         return self.green_now(gate) or STAGE_RANK.get(self.cleared(), 1) >= STAGE_RANK[CLEARED_BY_GATE[gate]]
 
-    def missing(self, gate: str) -> list:
+    def awaiting(self, gate: str) -> list:
+        """What the gate still needs besides its items: the decision, and for G1 the Lab Scale ownership."""
         m = []
-        if not self.items_closed(gate):
-            m.append(f"open {gate} items")
-        if self.pm.get(PT_SEND[gate], "") != "Yes":
-            m.append(f"{PT_SEND[gate]} = Yes")
+        if not self.decided(gate):
+            m.append(DECISION_LABEL[gate])
         if gate == "G1" and self.ownership() != "Accepted":
-            m.append("Lab Scale ownership_accepted = Accepted" + ("" if self.lab_one else " (no Lab Scale record)"))
+            m.append(OWNERSHIP_LABEL + ("" if self.lab_one else " (no Lab Scale record)"))
         return m
+
+    def missing(self, gate: str) -> list:
+        return ([] if self.items_closed(gate) else [f"open {gate} items"]) + self.awaiting(gate)
+
+
+def signed_records(records: list) -> list:
+    """Checklist records as status counts them (V3.1). Open, whatever item_status says:
+      - a Critical item whose decision is Approve / Approve with conditions but has no approver_signature:
+        item_status "Awaiting signature", item_id shown as "<id> (unsigned)"
+      - a Critical item decided Not applicable, or a Standard item ticked Not applicable, without na_reason:
+        item_status "Awaiting N/A reason", item_id shown as "<id> (no N/A reason)"
+    base_item_id keeps the real ID. Records are copied; nothing is written back."""
+    out = []
+    for r in records:
+        r = {**r, "base_item_id": r.get("item_id", "")}
+        cls = r.get("item_class")
+        if cls in ("Critical", "Standard") and r.get("superseded") != "Yes":
+            field = "decision" if cls == "Critical" else "ticked"
+            choice = r.get(field, "") or r.get("item_status", "")
+            if cls == "Critical" and choice in APPROVED and not r.get("approver_signature", "").strip():
+                r["item_status"], r["item_id"] = "Awaiting signature", f"{r['base_item_id']} (unsigned)"
+            elif choice == "Not applicable" and not r.get("na_reason", "").strip():
+                r["item_status"], r["item_id"] = "Awaiting N/A reason", f"{r['base_item_id']} (no N/A reason)"
+        out.append(r)
+    return out
 
 
 def read_state(client, pc: str) -> tuple:
@@ -259,7 +297,7 @@ def read_state(client, pc: str) -> tuple:
     prob = project_problem(found, pc)
     if prob:
         return None, prob
-    records = [rfv(s) for s in client.get_submissions(CHECKLIST, {"project_code": pc})]
+    records = signed_records([rfv(s) for s in client.get_submissions(CHECKLIST, {"project_code": pc})])
     lab = client.get_submissions(LAB_SCALE, {LS_KEY: pc})
     query = client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc})
     return State(pc, found[0], engine_project(found[0], pc), records, lab, query), None
@@ -273,7 +311,8 @@ def checkpoint_text(st: State, current: str) -> str:
 
 
 def l8_ok(records: list) -> str:
-    ok = any(r.get("item_id") == L8_ITEM and r.get("gate") == "G2" and r.get("superseded") != "Yes"
+    ok = any(r.get("base_item_id", r.get("item_id")) == L8_ITEM and r.get("gate") == "G2"
+             and r.get("superseded") != "Yes"
              and r.get("item_status") in L8_OK_STATUSES for r in records)
     return "Yes" if ok else "No"
 
@@ -325,7 +364,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     elif ev["traffic_light"] in ("Red", "Amber"):
         light, blockers = ev["traffic_light"], ev["blockers"]
     else:
-        light, blockers = "Amber", "Ready - awaiting " + " + ".join(st.missing(gate))
+        light, blockers = "Amber", "Awaiting: " + ", ".join(st.awaiting(gate))
     cleared = next_cleared(st.cleared(), st.passed("G1"), st.passed("G2"))
     checkpoint = checkpoint_text(st, current)
     sel_pt = SELECT_FIELDS[PROJECT_TRACKER]

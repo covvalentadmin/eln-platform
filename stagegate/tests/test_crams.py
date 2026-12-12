@@ -119,11 +119,29 @@ def call(fn, fake, *args, env=ENV, **kw):
     return code, out.getvalue()
 
 
+SIGNATURE = "https://files.example/signature.png"
+
+
+def decide(v, decision, signature=None, na_reason=None):
+    """A Critical decision as Clappia stores it: decision + item_status formula (+ signature / N/A reason)."""
+    v["decision"], v["item_status"] = [decision], [decision]
+    v["approver_signature"] = [signature]
+    v["na_reason"] = [na_reason]
+
+
 def close_gate(fake, gate):
     for r in fake.apps[CHECKLIST]:
         v = r["submissionFieldValues"]
         if v["gate"] == [gate]:
-            v["item_status"] = [CLOSED[v["item_class"][0]]]
+            if v["item_class"] == ["Critical"]:
+                decide(v, "Approve", signature=SIGNATURE)
+            else:
+                v["item_status"] = [CLOSED[v["item_class"][0]]]
+
+
+def item(fake, item_id):
+    return next(r["submissionFieldValues"] for r in fake.apps[CHECKLIST]
+                if r["submissionFieldValues"]["item_id"] == [item_id])
 
 
 # ---------------------------------------------------------------- field map / allowlist
@@ -328,7 +346,7 @@ def test_status_without_lab_scale_skips_and_reports():
     call(crams.run_inject, fake, PC)
     code, out = call(crams.run_status, fake, PC)
     assert code == EXIT_OK and "no Lab Scale record with project_fo O459E6; not written" in out
-    assert "Lab Scale ownership_accepted = Accepted (no Lab Scale record)" in out
+    assert "missing: open G1 items, Send to R&D, Lab Scale ownership (no Lab Scale record)" in out
 
 
 def test_status_g1_green_clears_lab_sample():
@@ -336,7 +354,7 @@ def test_status_g1_green_clears_lab_sample():
     call(crams.run_inject, fake, PC)
     close_gate(fake, "G1")
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and "Ready - awaiting Lab Scale ownership_accepted = Accepted" in out
+    assert code == EXIT_OK and "  blockers: Awaiting: Lab Scale ownership" in out
     assert pt_vals(fake)["traffic_light"] == "Amber" and pt_vals(fake)["sg_g1_ready"] == "Yes"
     fake.rec(LAB_SCALE, "LS1")["submissionFieldValues"]["ownership_accepted"] = ["Accepted"]
     code, out = call(crams.run_status, fake, PC)
@@ -389,6 +407,117 @@ def test_status_dry_run_reads_only():
     assert code == EXIT_OK and len(fake.writes()) == n and "would update" in out
 
 
+# ---------------------------------------------------------------- V3.1: decided via workflow marker, signed Criticals
+@pytest.mark.parametrize("gate,toggle,marker", [("G1", "send_to_rd", "task_for_r_1"),
+                                                ("G2", "send_to_pilot", "task_for_p")])
+def test_gate_decided_via_workflow_marker_when_toggle_reset(gate, toggle, marker):
+    """The live PT workflow sets the toggle back to "No" and fills the marker: still decided."""
+    fake = world(pt=pt_record(**{toggle: "No", marker: "Sample to be initiated"}))
+    st, _ = crams.read_state(ClappiaClient(crams.load_config(dict(ENV), None), transport=fake), PC)
+    assert st.decided(gate) and DECISION_LABEL_OF[gate] not in st.awaiting(gate)
+    fake2 = world(pt=pt_record(**{toggle: "No", marker: None}))
+    st2, _ = crams.read_state(ClappiaClient(crams.load_config(dict(ENV), None), transport=fake2), PC)
+    assert not st2.decided(gate) and DECISION_LABEL_OF[gate] in st2.awaiting(gate)
+
+
+DECISION_LABEL_OF = {"G1": "Send to R&D", "G2": "Send to pilot"}
+
+
+def test_g1_green_via_marker_with_toggle_reset_to_no():
+    fake = world(pt=pt_record(send_to_rd="No", task_for_r_1="Sample to be initiated"))
+    call(crams.run_inject, fake, PC)
+    close_gate(fake, "G1")
+    fake.rec(LAB_SCALE, "LS1")["submissionFieldValues"]["ownership_accepted"] = ["Accepted"]
+    code, out = call(crams.run_status, fake, PC)
+    assert code == EXIT_OK and pt_vals(fake)["traffic_light"] == "Green"
+    assert pt_vals(fake)["sg_cleared_stage"] == "Lab Sample"
+    assert all(not ({"send_to_rd", "task_for_r_1", "task_for_p", "send_to_pilot"} & set(b.get("data", {})))
+               for _, b in fake.writes())
+
+
+def test_g2_green_via_marker_with_toggle_reset_to_no():
+    fake = world(pt=pt_record(send_to_rd="No", task_for_r_1="Sample to be initiated",
+                              send_to_pilot="No", task_for_p="Pilot to be initiated"))
+    call(crams.run_inject, fake, PC)
+    close_gate(fake, "G1")
+    fake.rec(LAB_SCALE, "LS1")["submissionFieldValues"]["ownership_accepted"] = ["Accepted"]
+    assert call(crams.run_open_gate, fake, PC, "G2")[0] == EXIT_OK
+    close_gate(fake, "G2")
+    code, out = call(crams.run_status, fake, PC)
+    assert code == EXIT_OK and pt_vals(fake)["traffic_light"] == "Green"
+    assert pt_vals(fake)["sg_cleared_stage"] == "Pilot Batch" and pt_vals(fake)["sg_g2_ready"] == "Yes"
+
+
+@pytest.mark.parametrize("decision,signature,na_reason,closed,label", [
+    ("Approve", None, None, False, "DF-G1 (unsigned)"),
+    ("Approve with conditions", None, None, False, "DF-G1 (unsigned)"),
+    ("Approve", SIGNATURE, None, True, None),
+    ("Approve with conditions", SIGNATURE, None, True, None),
+    ("Not applicable", None, "Reagent dropped from route", True, None),
+    ("Not applicable", None, None, False, "DF-G1 (no N/A reason)"),
+    ("Reject", SIGNATURE, None, False, "DF-G1"),
+])
+def test_critical_closed_only_when_signed(decision, signature, na_reason, closed, label):
+    fake = world()
+    call(crams.run_inject, fake, PC)
+    close_gate(fake, "G1")
+    decide(item(fake, "DF-G1"), decision, signature, na_reason)
+    code, out = call(crams.run_status, fake, PC)
+    pt = pt_vals(fake)
+    assert (pt["sg_g1_ready"] == "Yes") is closed
+    if closed:
+        assert pt["traffic_light"] == "Amber" and pt["sg_blockers"] == "Awaiting: Send to R&D, Lab Scale ownership"
+        assert pt["open_critical"] == "0"
+    else:
+        assert pt["traffic_light"] == "Red" and pt["sg_blockers"] == f"Critical: {label}"
+        assert pt["open_critical"] == "1"
+
+
+@pytest.mark.parametrize("ticked,item_status,na_reason,closed", [
+    ("Not applicable", "Not applicable", None, False),
+    ("Not applicable", "Not applicable", "No customer spec at this stage", True),
+    ("Yes", "Done", None, True),
+    ("No", "Open", None, False),
+])
+def test_standard_not_applicable_needs_na_reason(ticked, item_status, na_reason, closed):
+    fake = world()
+    call(crams.run_inject, fake, PC)
+    close_gate(fake, "G1")
+    v = item(fake, "G1-05")
+    v["ticked"], v["item_status"], v["na_reason"] = [ticked], [item_status], [na_reason]
+    call(crams.run_status, fake, PC)
+    pt = pt_vals(fake)
+    assert (pt["sg_g1_ready"] == "Yes") is closed
+    if closed:
+        assert pt["sg_blockers"] == "Awaiting: Send to R&D, Lab Scale ownership"
+    else:
+        label = "G1-05 (no N/A reason)" if ticked == "Not applicable" else "G1-05"
+        assert pt["traffic_light"] == "Amber" and pt["sg_blockers"] == f"Standard: {label}"
+        assert pt["open_standard"] == "1"
+
+
+def test_unsigned_hard_stop_shows_under_hard_stop():
+    fake = world()
+    call(crams.run_inject, fake, PC)
+    close_gate(fake, "G1")
+    decide(item(fake, "DF-R5"), "Approve")
+    call(crams.run_status, fake, PC)
+    assert pt_vals(fake)["sg_blockers"] == "HARD STOP: DF-R5 (unsigned)"
+
+
+def test_signed_records_copies_and_keeps_base_id():
+    recs = [{"item_id": "X", "item_class": "Critical", "decision": "Approve", "item_status": "Approve"}]
+    out = crams.signed_records(recs)
+    assert out[0]["item_id"] == "X (unsigned)" and out[0]["base_item_id"] == "X"
+    assert out[0]["item_status"] == "Awaiting signature" and recs[0]["item_id"] == "X"   # input untouched
+
+
+@pytest.mark.parametrize("field", ["send_to_rd", "task_for_r_1", "task_for_p", "send_to_pilot", "current_st_2"])
+def test_decision_fields_never_writable(field):
+    for mode in ("engine", "seed"):
+        assert write_problems(mode, "edit", PROJECT_TRACKER, {field})
+
+
 # ---------------------------------------------------------------- open-gate
 def test_open_gate_refused_until_g1_passed_then_opens_g2():
     fake = world()
@@ -410,7 +539,10 @@ def test_open_gate_refused_until_g1_passed_then_opens_g2():
     assert pt_vals(fake)["checkpoint_status"].startswith("No — open:")
     for r in fake.apps[CHECKLIST]:
         if r["submissionFieldValues"]["item_id"] == ["L-8"]:
-            r["submissionFieldValues"]["item_status"] = ["Approve with conditions"]
+            decide(r["submissionFieldValues"], "Approve with conditions")          # unsigned: not OK yet
+    call(crams.run_status, fake, PC)
+    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "No"
+    item(fake, "L-8")["approver_signature"] = [SIGNATURE]
     call(crams.run_status, fake, PC)
     assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "Yes"
 
