@@ -32,21 +32,21 @@
       "risk_finding": "TEST: route uses benzene (ICH Q3C Class 1 solvent)",
       "risk_rule": "DF-R5",
       "risk_score": "5",
-      "risk_evidence": "Route reagent list",
+      "risk_evidence": "https://example.com/O459E6-route-reagent-list",
       "risk_confidence": "High"
     },
     {
       "risk_finding": "TEST: reagent is an EU drug precursor (Cat 3)",
       "risk_rule": "DF-G1",
       "risk_score": "4",
-      "risk_evidence": "EU 273/2004 annex",
+      "risk_evidence": "https://example.com/O459E6-EU-273-2004-annex",
       "risk_confidence": "High"
     },
     {
       "risk_finding": "TEST: route patent expires within 18 months of launch",
       "risk_rule": "DF-R3",
       "risk_score": "3",
-      "risk_evidence": "Patent family search",
+      "risk_evidence": "https://example.com/O459E6-patent-family-search",
       "risk_confidence": "Medium"
     }
   ],

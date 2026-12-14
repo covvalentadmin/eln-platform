@@ -547,6 +547,118 @@ def test_open_gate_refused_until_g1_passed_then_opens_g2():
     assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "Yes"
 
 
+# ---------------------------------------------------------------- V3.2: carry-forward
+def g1_passed_world(conditions="Replace benzene before scale-up", signed=True, parent="DF-R5"):
+    """O459E6 after G1: every item closed (signed), G1 decided, Lab Scale ownership accepted; `parent` decided
+    Approve with conditions."""
+    fake = world(pt=pt_record(send_to_rd="No", task_for_r_1="Sample to be initiated"))
+    call(crams.run_inject, fake, PC)
+    close_gate(fake, "G1")
+    v = item(fake, parent)
+    decide(v, "Approve with conditions", signature=SIGNATURE if signed else None)
+    v["conditions"] = [conditions]
+    fake.rec(LAB_SCALE, "LS1")["submissionFieldValues"]["ownership_accepted"] = ["Accepted"]
+    return fake
+
+
+def cf_creates(fake):
+    return [c["data"] for c in fake.creates(CHECKLIST) if c["data"].get("source") == ["Carry-forward"]]
+
+
+def test_open_gate_creates_carry_forward_item_from_signed_condition():
+    fake = g1_passed_world()
+    call(crams.run_status, fake, PC)                      # a signed approval with conditions closes the item
+    assert pt_vals(fake)["traffic_light"] == "Green"
+    code, out = call(crams.run_open_gate, fake, PC, "G2")
+    assert code == EXIT_OK, out
+    assert "17 core items, 1 carry-forward item(s)" in out
+    parent = item(fake, "DF-R5")
+    (d,) = cf_creates(fake)
+    assert d["item_id"] == "DF-R5-C1" and d["gate"] == ["G2"] and d["item_class"] == ["Standard"]
+    assert d["item_title"] == d["acceptance_criterion"] == "Replace benzene before scale-up"
+    assert d["idempotency_key"] == f"{PC}|G2|DF-R5-C1" and d["checkpoint"] == ["Before gate decision"]
+    assert d["owner_email"] == parent["owner_email"][0] and d["approver_email"] == parent["approver_email"][0]
+    assert d["approver_role"] == parent["approver_role"][0] and d["hard_stop"] == ["No"]
+    assert len(fake.creates(CHECKLIST)) == 16 + 18
+    assert [e["data"] for e in fake.edits(PROJECT_TRACKER)][-1] == {"sg_current_gate": ["G2 Sample"]}
+
+
+@pytest.mark.parametrize("conditions,expected", [
+    ("Replace benzene", ["DF-R5-C1"]),
+    ("Replace benzene\nRe-test residual solvent\r\n\n  Confirm supplier  ", ["DF-R5-C1", "DF-R5-C2", "DF-R5-C3"]),
+])
+def test_carry_forward_one_item_per_condition_line(conditions, expected):
+    fake = g1_passed_world(conditions=conditions)
+    assert call(crams.run_open_gate, fake, PC, "G2")[0] == EXIT_OK
+    made = cf_creates(fake)
+    assert [d["item_id"] for d in made] == expected
+    assert made[-1]["item_title"] == condition_last(conditions)
+
+
+def condition_last(text):
+    return [ln.strip() for ln in text.splitlines() if ln.strip()][-1]
+
+
+def test_carry_forward_skips_unsigned_empty_and_plain_approve():
+    recs = crams.signed_records([
+        {"item_id": "A", "gate": "G1", "item_class": "Critical", "decision": "Approve with conditions",
+         "item_status": "Approve with conditions", "conditions": "x"},                              # unsigned
+        {"item_id": "B", "gate": "G1", "item_class": "Critical", "decision": "Approve with conditions",
+         "approver_signature": SIGNATURE, "conditions": "  \n "},                                   # no lines
+        {"item_id": "C", "gate": "G1", "item_class": "Critical", "decision": "Approve",
+         "approver_signature": SIGNATURE, "conditions": "x"},                                        # no conditions decision
+        {"item_id": "D", "gate": "G1", "item_class": "Critical", "decision": "Approve with conditions",
+         "approver_signature": SIGNATURE, "conditions": "x", "superseded": "Yes"},                  # superseded
+        {"item_id": "E", "gate": "G2", "item_class": "Critical", "decision": "Approve with conditions",
+         "approver_signature": SIGNATURE, "conditions": "x"},                                        # wrong gate
+        {"item_id": "F", "gate": "G1", "item_class": "Standard", "decision": "Approve with conditions",
+         "approver_signature": SIGNATURE, "conditions": "x"},                                        # not Critical
+    ])
+    items, notes = crams.carry_forward_items(recs, PC, "G2")
+    assert items == [] and notes == ["A: 1 condition(s) not carried forward: decision not signed"]
+
+
+def test_carry_forward_command_for_open_gate_is_idempotent():
+    fake = g1_passed_world()
+    assert call(crams.run_open_gate, fake, PC, "G2")[0] == EXIT_OK
+    item(fake, "DF-G1")["decision"] = ["Approve with conditions"]          # a later condition on another parent
+    item(fake, "DF-G1")["item_status"] = ["Approve with conditions"]
+    item(fake, "DF-G1")["conditions"] = ["Licence copy on file"]
+    n = len(fake.writes())
+    code, out = call(crams.run_carry_forward, fake, PC, "G2", dry_run=True)
+    assert code == EXIT_OK and "would create Checklist item O459E6|G2|DF-G1-C1" in out
+    assert "skipped      Checklist item O459E6|G2|DF-R5-C1  -- already exists" in out
+    assert len(fake.writes()) == n                        # dry run: reads only
+    code, out = call(crams.run_carry_forward, fake, PC, "G2")
+    assert code == EXIT_OK and "summary: created=1, updated=0, skipped=1, error=0" in out
+    assert fake.edits(PROJECT_TRACKER)[-1]["data"] == {"sg_current_gate": ["G2 Sample"]}   # nothing new on PT
+    edits_before = len(fake.edits())
+    code, out = call(crams.run_carry_forward, fake, PC, "G2")
+    assert code == EXIT_OK and "created=0" in out and len(fake.edits()) == edits_before
+
+
+def test_carry_forward_command_refuses_gate_not_open():
+    fake = g1_passed_world()
+    code, out = call(crams.run_carry_forward, fake, PC, "G2")
+    assert code == EXIT_REFUSED and "G2 is not open for O459E6" in out and fake.creates(CHECKLIST)[16:] == []
+    code, out = call(crams.run_carry_forward, fake, PC, "G3")
+    assert code == EXIT_REFUSED and "not supported" in out
+
+
+def test_carry_forward_cli_is_crams_only(capsys):
+    with pytest.raises(SystemExit):
+        cli_main(["carry-forward", "--project", PC, "--gate", "G2"])
+    assert "carry-forward is for the crams profile only" in capsys.readouterr().err
+
+
+def test_fx6_risk_evidence_are_urls():
+    d = json.load(open(FX6, encoding="utf-8"))
+    assert [r["risk_evidence"] for r in d["risks"]] == [
+        "https://example.com/O459E6-route-reagent-list",
+        "https://example.com/O459E6-EU-273-2004-annex",
+        "https://example.com/O459E6-patent-family-search"]
+
+
 # ---------------------------------------------------------------- seed-fx
 def seed_world():
     f = LiveFake()

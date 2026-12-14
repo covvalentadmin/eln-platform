@@ -1,5 +1,6 @@
 """stagegate CLI — v0.1. `preview` (offline dry run), `inject` (Clappia write), `status` (traffic light),
-`open-gate` (open G2 for a project that has passed G1), `seed-fx` (crams test data only).
+`open-gate` (open G2 for a project that has passed G1), `seed-fx` (crams test data only),
+`carry-forward` (crams: condition items for a gate already open).
 
 --profile (V3): `test` (default) = the SG-TEST apps, unchanged; `crams` = the live CRAMS apps
 (stagegate/profiles.py), always with --project, never with a fixture."""
@@ -89,13 +90,21 @@ def main(argv=None) -> int:
                         "charter and kickoff risks, and create its Lab Scale record")
     sf.add_argument("fixture")
     sf.add_argument("--dry-run", action="store_true", help="READS Clappia but writes nothing; prints the plan")
-    for sp in (ij, st, og, sf):
+    cf = sub.add_parser("carry-forward", help="crams: create the carry-forward items (conditions of the previous "
+                        "gate's signed Critical approvals) for a gate that is already open (idempotent)")
+    cf.add_argument("--project", required=True, help="Project code, e.g. O459E6")
+    cf.add_argument("--gate", required=True, help="Gate the items go to; only G2 is supported")
+    cf.add_argument("--dry-run", action="store_true", help="READS Clappia but writes nothing; prints the plan")
+    cf.add_argument("--allow-live", action="store_true", help="Allow codes not in SG_TEST_CODES")
+    for sp in (ij, st, og, sf, cf):
         sp.add_argument("--profile", choices=PROFILES, default=DEFAULT_PROFILE,
                         help="App set: test = SG-TEST apps (default), crams = live CRAMS apps")
     a = p.parse_args(argv)
     crams = getattr(a, "profile", DEFAULT_PROFILE) == "crams"
     if a.cmd == "seed-fx" and not crams:
         sf.error("seed-fx is for the crams profile only: pass --profile crams")
+    if a.cmd == "carry-forward" and not crams:
+        cf.error("carry-forward is for the crams profile only: pass --profile crams")
     if a.cmd in ("inject", "status") and crams and (a.fixture or not a.project):
         (ij if a.cmd == "inject" else st).error("the crams profile takes --project, never a fixture")
     if a.cmd == "inject" and not crams and (a.project or not a.fixture):
@@ -112,6 +121,8 @@ def main(argv=None) -> int:
             if a.cmd == "open-gate":
                 return cr.run_open_gate(a.project, a.gate, dry_run=a.dry_run, allow_live=a.allow_live,
                                         skip_precondition=a.skip_precondition)
+            if a.cmd == "carry-forward":
+                return cr.run_carry_forward(a.project, a.gate, dry_run=a.dry_run, allow_live=a.allow_live)
             return cr.run_seed_fx(a.fixture, dry_run=a.dry_run)
         if a.cmd == "status":
             from stagegate.status import run_status

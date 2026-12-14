@@ -18,6 +18,9 @@ Gates:
   A Critical item counts as closed only when signed (V3.1): Approve / Approve with conditions needs
   approver_signature; Not applicable needs na_reason (the API accepts decisions without either).
   A gate whose stage is already cleared (sg_cleared_stage) stays Green; sg_cleared_stage never moves back.
+Carry-forward (V3.2): when gate N opens (open-gate, or `carry-forward` for a gate already open), every signed
+Critical item of gate N-1 decided "Approve with conditions" becomes one Standard item at gate N per line of its
+conditions: item_id <parent>-C1, -C2, ..., source "Carry-forward", owner/approver copied from the parent.
 --dry-run READS Clappia (it needs the live records) but writes nothing.
 """
 from __future__ import annotations
@@ -31,7 +34,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
-from stagegate.engine import build_checklist, build_core_items, load_library
+from stagegate.engine import Item, build_checklist, build_core_items, load_library
 from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, guard_enabled, load_config,
                               to_payload)
 from stagegate.pilot import entry_violations, refuse
@@ -469,12 +472,102 @@ def _write_query(st: State, pt_ok: bool, cleared: str, write, rows) -> None:
                                          SELECT_FIELDS[PROJECT_QUERY]), target)
 
 
+# ---------------------------------------------------------------- carry-forward (V3.2)
+CONDITIONS_DECISION = "Approve with conditions"
+CARRY_SOURCE = "Carry-forward"
+
+
+def condition_lines(text: str) -> list:
+    """One condition per non-empty line."""
+    return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+
+
+def carry_forward_items(records: list, pc: str, gate: str) -> tuple:
+    """(items, notes). From the previous gate's Critical items decided "Approve with conditions" with conditions
+    and an approver_signature: one Standard item at `gate` per condition line. Unsigned parents are not carried
+    (a note says so). `records` come from read_state (signed_records: base_item_id is the real ID)."""
+    prev = SUPPORTED_OPEN[gate]["previous"]
+    items, notes = [], []
+    for r in records:
+        if (r.get("gate") != prev or r.get("item_class") != "Critical" or r.get("superseded") == "Yes"
+                or r.get("decision", "") != CONDITIONS_DECISION):
+            continue
+        parent = r.get("base_item_id") or r.get("item_id", "")
+        lines = condition_lines(r.get("conditions", ""))
+        if not lines:
+            continue
+        if not r.get("approver_signature", "").strip():
+            notes.append(f"{parent}: {len(lines)} condition(s) not carried forward: decision not signed")
+            continue
+        for n, line in enumerate(lines, start=1):
+            items.append(Item(pc, gate, f"{parent}-C{n}", CARRY_SOURCE, line, line, "Standard",
+                              owner_email=r.get("owner_email", ""), approver_role=r.get("approver_role", ""),
+                              approver_email=r.get("approver_email", ""), checkpoint="gate"))
+    return items, notes
+
+
+def gate_of(label: str) -> Optional[str]:
+    """Project Tracker sg_current_gate label -> gate ("" -> G1; "G3 Pilot" -> G3; "Closed" -> None)."""
+    if not label:
+        return "G1"
+    head = label.split()[0]
+    return head if head in ("G1", "G2", "G3", "G4") else None
+
+
+def run_carry_forward(project: str, gate: str, dry_run: bool = False, allow_live: bool = False,
+                      env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
+                      client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None) -> int:
+    """Create the carry-forward items of a gate that is already open. Idempotent; writes nothing else."""
+    out, cmd, pc = _out(out), "carry-forward", project or ""
+    if gate not in SUPPORTED_OPEN:
+        print(f"{cmd} refused: gate {gate!r} is not supported (supported: {', '.join(SUPPORTED_OPEN)}). "
+              "Nothing done.", file=out)
+        return EXIT_REFUSED
+    cfg = _preflight(cmd, pc, allow_live, env, dotenv_path, out)
+    if cfg is None:
+        return EXIT_REFUSED
+    lib = _library()
+    client = client_factory(cfg)
+    try:
+        st, prob = read_state(client, pc)
+    except ClappiaError as ex:
+        print(f"{cmd} {pc}: read failed, nothing written: {ex}", file=out)
+        return EXIT_ERRORS
+    if prob:
+        print(f"{cmd} refused: {prob}. Nothing written.", file=out)
+        return EXIT_REFUSED
+    current = gate_of(st.pm.get(PT_GATE, ""))
+    if current is None or current < gate:
+        print(f"{cmd} refused: {gate} is not open for {pc} ({PT_GATE} is {st.pm.get(PT_GATE, '')!r}); "
+              f"run open-gate first. Nothing written.", file=out)
+        return EXIT_REFUSED
+    items, notes = carry_forward_items(st.records, pc, gate)
+    violations = entry_violations(role_entries(pc, st.pm) + item_entries(items), lib.settings)
+    if violations:
+        refuse(cmd, violations, out, nothing="Nothing written")
+        return EXIT_REFUSED
+    print(f"{cmd} {pc} {gate} (crams): {len(items)} carry-forward item(s) from "
+          f"{SUPPORTED_OPEN[gate]['previous']} conditions", file=out)
+    for n in notes:
+        print(f"  note: {n}", file=out)
+    rows = []
+    try:
+        _create_items(GuardedWriter(client, "engine"), items, {r.get("idempotency_key") for r in st.records},
+                      dry_run, rows)
+    except WriteRefused as ex:
+        print(f"{cmd} refused: {ex}. Nothing written.", file=out)
+        return EXIT_REFUSED
+    _render(rows, out, dry_run)
+    return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK
+
+
 # ---------------------------------------------------------------- open-gate
 def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bool = False,
                   skip_precondition: bool = False, env: Optional[dict] = None,
                   dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                   client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None) -> int:
-    """Open G2: create the G2 core items from the live Project Tracker record, then sg_current_gate."""
+    """Open G2: create the G2 core items from the live Project Tracker record and the carry-forward items from
+    G1 conditions, then sg_current_gate."""
     out, cmd, pc = _out(out), "open-gate", project or ""
     spec = SUPPORTED_OPEN.get(gate)
     if spec is None:
@@ -505,14 +598,18 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
         for m in st.missing(prev):
             print(f"  missing: {m}", file=out)
         return EXIT_REFUSED
-    items = build_core_items(st.pm, lib, gate)
+    core = build_core_items(st.pm, lib, gate)
+    carried, notes = carry_forward_items(st.records, pc, gate)
+    items = core + carried
     violations = entry_violations(role_entries(pc, st.pm) + item_entries(items), lib.settings)
     if violations:
         refuse(cmd, violations, out, nothing="Nothing written")
         return EXIT_REFUSED
 
-    print(f"{cmd} {pc} {gate} (crams): {len(items)} core items; {prev} "
+    print(f"{cmd} {pc} {gate} (crams): {len(core)} core items, {len(carried)} carry-forward item(s); {prev} "
           + ("passed" if passed else "precondition SKIPPED (--skip-precondition)"), file=out)
+    for n in notes:
+        print(f"  note: {n}", file=out)
     rows = []
     writer = GuardedWriter(client, "engine")
     existing = {r.get("idempotency_key") for r in st.records}
