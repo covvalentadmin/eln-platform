@@ -12,21 +12,24 @@ Order (every read before any write; nothing is written if a read, the preconditi
   4. pilot guard on every email the run would write: item owner/approver, the Decision's receiving lead
   5. writes, idempotent: missing G2 core items (by idempotency_key project|G2|item_id, payload exactly as
      inject's), the G2 Gate Decision if missing (receiving_poc_email = Pilot coordination), and the
-     Projects record's current_stage ONLY (a system field), only if it differs.
+     Projects record's current_stage ONLY (a system field), only if it differs. Each batch (items + Decision,
+     then current_stage) is read back until visible (readback.py); current_stage waits for the first batch.
 
 --dry-run READS Clappia (it needs the live record) but writes nothing.
 """
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config, fv
 from stagegate.engine import _Resolver, build_core_items, load_library
 from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, _changed, guard_enabled,
-                              guard_project, load_config, to_payload)
+                              guard_project, load_config, read_back, to_payload)
 from stagegate.pilot import planned_violations, refuse
+from stagegate.readback import TARGET
 from stagegate.status import check_system_fields
 
 SUPPORTED = {"G2": {"previous": "G1", "current_stage": "G2 Sample", "receiver_role": "Pilot coordination"}}
@@ -66,7 +69,8 @@ def _render(rows, out, dry_run: bool):
 def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bool = False,
                   skip_precondition: bool = False, env: Optional[dict] = None,
                   dotenv_path: Optional[Path] = DEFAULT_DOTENV,
-                  client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None) -> int:
+                  client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
+                  sleep: Callable[[float], None] = time.sleep) -> int:
     out = sys.stdout if out is None else out
     pc = project or ""
     spec = SUPPORTED.get(gate)
@@ -94,6 +98,7 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
         print(f"Missing config for a live run: {', '.join(missing)}. Nothing done.", file=out)
         return EXIT_REFUSED
     client = client_factory(cfg)
+    rb = read_back(client, cfg, pc, sleep, out)
 
     # 1. Reads (all of them before any write).
     try:
@@ -154,9 +159,11 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
             rows.append((create, f"Gate Item {key}", who))
             continue
         try:
-            rows.append((create, f"Gate Item {key}", client.create_submission(cfg.app_gate_items,
-                                                                              to_payload(it.to_clappia(), sel_gi))))
+            payload = to_payload(it.to_clappia(), sel_gi)
+            sid = client.create_submission(cfg.app_gate_items, payload)
+            rows.append((create, f"Gate Item {key}", sid))
             existing.add(key)
+            rb.wrote(cfg.app_gate_items, "Gate Item", sid, payload)
         except ClappiaError as ex:
             rows.append(("error", f"Gate Item {key}", str(ex)))
 
@@ -171,8 +178,10 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
         rows.append((create, target, f"receiving_poc_email={_flag(receiver, receiver_fb)}"))
     else:
         try:
-            rows.append((create, target, client.create_submission(cfg.app_gate_decision,
-                                                                  to_payload(decision, sel_gd))))
+            payload = to_payload(decision, sel_gd)
+            sid = client.create_submission(cfg.app_gate_decision, payload)
+            rows.append((create, target, sid))
+            rb.wrote(cfg.app_gate_decision, "Gate Decision", sid, payload)
         except ClappiaError as ex:
             rows.append(("error", target, str(ex)))
 
@@ -182,7 +191,12 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
     target = f"Project Master {pc}"
     diff = _changed(pm, to_payload({"current_stage": spec["current_stage"]}, sel_pm))
     earlier_errors = sum(1 for s, _, _ in rows if s == "error")
-    if earlier_errors:
+    unseen = rb.confirm()
+    if unseen:
+        rows.append(("error", TARGET, unseen))
+        rows.append(("skipped", target, "current_stage not changed: written records not visible yet; "
+                                         "re-run open-gate once they are"))
+    elif earlier_errors:
         rows.append(("skipped", target, f"current_stage not changed: {earlier_errors} earlier write error(s); "
                                          "re-run open-gate"))
     elif not diff:
@@ -196,8 +210,12 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
             try:
                 client.edit_submission(cfg.app_project_master, pm_sid, diff)
                 rows.append((update, target, detail))
+                rb.wrote(cfg.app_project_master, "Project Master", pm_sid, diff)
             except ClappiaError as ex:
                 rows.append(("error", target, str(ex)))
+            unseen = rb.confirm()
+            if unseen:
+                rows.append(("error", TARGET, unseen))
 
     _render(rows, out, dry_run)
     return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK

@@ -15,6 +15,7 @@ Branch: `feature/stage-gate`. No Azure, no ELN, no SharePoint integration in v0.
 | `stagegate/readiness.py` | Traffic light + gate-ready from Gate Items records |
 | `stagegate/cli.py` | `preview`, `inject`; `status` (Day 4) |
 | `stagegate/clappia.py` | Thin stdlib client: create / edit / getSubmissions (`x-api-key` auth), tiny `.env` loader |
+| `stagegate/readback.py` | Read-after-write check: waits until written records are visible (V3.3) |
 | `stagegate/inject.py` | Idempotent write: Project Master upsert → missing Gate Items → G1 Gate Decision |
 | `fixtures/FX-{1,2,3}.json` | Clean / hazardous / blocked; role holders = pilot users |
 
@@ -58,6 +59,15 @@ Kickoff risks come from the Project Tracker repeating section (`stagegate/risks.
 rule's `stage` in `data/flag_rules_g1.yaml`, unknown rules are skipped and reported.
 G1 Green = all G1 items closed + send_to_rd = Yes + Lab Scale ownership_accepted = Accepted;
 G2 Green = all G2 items closed + send_to_pilot = Yes. sg_cleared_stage never moves backwards.
+
+## Read-after-write check (V3.3)
+
+Clappia's search index lags behind writes. After each write batch, every command (both profiles) re-reads the
+project's records by project code and matches them on submission ID until each one shows the values written:
+5 tries, waiting 2, 4, 8 and 16 s in between (`stagegate/readback.py`). If a record is still missing or stale,
+the run ends with exit code 1 and a `Read-back` error listing the submission IDs. Clappia accepted those writes,
+so check the IDs there and do not re-run until they show. `open-gate` moves the stage only once its new items are
+visible.
 
 ## Classification (spec)
 | Input | Class | Gate |

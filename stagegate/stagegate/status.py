@@ -12,7 +12,7 @@ readiness.evaluate() gives Red / Amber / Ready from THAT gate's items only; the 
 Writes that gate's Decision (gate_ready, blockers, readiness_checked_at). The Projects record (light,
 counts, last_engine_run; at G2 also checkpoint_status "Experiments may start") is written only when the
 evaluated gate is the project's CURRENT gate. Only fields that changed are written; the timestamp fields
-are added only alongside a real change.
+are added only alongside a real change. The edits are then read back until visible (readback.py).
 
 --dry-run makes NO network calls: it evaluates the fixture's checklist as freshly injected
 (every item open, no decision yet) and shows what would be written.
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -31,8 +32,10 @@ from typing import Callable, Optional
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config, fv, norm_value
 from stagegate.engine import SettingsError, build_checklist, load_library
 from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, GATE, _changed, clappia_project_fields,
-                              gate_decision_record, guard_enabled, guard_project, load_config, to_payload)
+                              gate_decision_record, guard_enabled, guard_project, load_config, read_back,
+                              to_payload)
 from stagegate.pilot import planned_violations, record_violations, refuse
+from stagegate.readback import TARGET
 from stagegate.readiness import evaluate, experiments_may_start
 
 AWAITING = "Ready - awaiting Pass + ownership"
@@ -101,7 +104,7 @@ def run_status(fixture: Optional[str] = None, project: Optional[str] = None, dry
                dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                client_factory: Callable[[Config], ClappiaClient] = ClappiaClient,
                out=sys.stdout, now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-               gate: Optional[str] = None) -> int:
+               gate: Optional[str] = None, sleep: Callable[[float], None] = time.sleep) -> int:
     cfg = load_config(env, dotenv_path)
     if not guard_enabled(cfg, "status", out):
         return EXIT_REFUSED
@@ -164,6 +167,7 @@ def run_status(fixture: Optional[str] = None, project: Optional[str] = None, dry
         print(f"Missing config for a live run: {', '.join(missing)}. Nothing done.", file=out)
         return EXIT_REFUSED
     client = client_factory(cfg)
+    rb = read_back(client, cfg, pc, sleep, out)
     errors, edits = [], []
 
     # Reads. Gate Items and the Gate Decision decide the light, so failing either aborts.
@@ -224,6 +228,7 @@ def run_status(fixture: Optional[str] = None, project: Optional[str] = None, dry
             except ClappiaError as ex:
                 errors.append(f"{label} {sid}: {ex}")
                 return
+            rb.wrote(app, label, sid, diff)
         edits.append((f"{label} {sid}", diff))
 
     if len(pms) != 1:
@@ -239,5 +244,8 @@ def run_status(fixture: Optional[str] = None, project: Optional[str] = None, dry
         write(cfg.app_gate_decision, decisions[0], gd_fields(ev, blockers), "readiness_checked_at",
               f"Gate Decision {gate}")
 
+    unseen = rb.confirm()
+    if unseen:
+        errors.append(f"{TARGET}: {unseen}")
     _report(out, pc, gate, light, ev, blockers, edits, errors, checkpoint=checkpoint)
     return EXIT_ERRORS if errors else EXIT_OK

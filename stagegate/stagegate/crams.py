@@ -21,6 +21,8 @@ Gates:
 Carry-forward (V3.2): when gate N opens (open-gate, or `carry-forward` for a gate already open), every signed
 Critical item of gate N-1 decided "Approve with conditions" becomes one Standard item at gate N per line of its
 conditions: item_id <parent>-C1, -C2, ..., source "Carry-forward", owner/approver copied from the parent.
+Read-back (V3.3): after each write batch the written records are re-read by project code until they show the
+values written (readback.py); if they do not, the run ends with an error listing their submission IDs.
 --dry-run READS Clappia (it needs the live records) but writes nothing.
 """
 from __future__ import annotations
@@ -45,6 +47,7 @@ from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, L8_ITEM
                                 PT_SEND, PT_SWITCH, READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS,
                                 SELECT_FIELDS, STAGE_RANK, GuardedWriter, WriteRefused, changed, crams_settings,
                                 next_cleared, parse_test_codes, rfv, stage_rank, value)
+from stagegate.readback import TARGET, ReadBack
 from stagegate.readiness import evaluate, experiments_may_start
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
 from stagegate.status import utc_stamp
@@ -104,6 +107,23 @@ def read_project(client, pc: str) -> list:
     return found or client.get_submissions(PROJECT_TRACKER, {PT_KEY_FALLBACK: pc})
 
 
+def read_back(client, pc: str, sleep, out) -> ReadBack:
+    """ReadBack over the crams apps, read by project code as every command reads them."""
+    return ReadBack({PROJECT_TRACKER: lambda: read_project(client, pc),
+                     CHECKLIST: lambda: client.get_submissions(CHECKLIST, {"project_code": pc}),
+                     LAB_SCALE: lambda: client.get_submissions(LAB_SCALE, {LS_KEY: pc}),
+                     PROJECT_QUERY: lambda: client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc})},
+                    changed, sleep, out)
+
+
+def _confirm(rb: ReadBack, rows) -> bool:
+    """True if the batch is visible; otherwise an error row with the unseen IDs."""
+    unseen = rb.confirm()
+    if unseen:
+        rows.append(("error", TARGET, unseen))
+    return not unseen
+
+
 def project_problem(found: list, pc: str) -> Optional[str]:
     if len(found) != 1:
         return f"{len(found)} Project Tracker records for {pc}; expected exactly 1"
@@ -144,9 +164,10 @@ def _is_end_app_error(ex: Exception) -> bool:
     return END_APP_FIELD in str(ex)
 
 
-def _create_items(writer, items, existing, dry_run, rows):
+def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack) -> bool:
     """Create the checklist items whose idempotency_key is not in `existing` (every payload is checked
-    against the allowlist first, so a refusal happens before the first write)."""
+    against the allowlist first, so a refusal happens before the first write), then read them back.
+    False if a created item is still not visible."""
     sel = SELECT_FIELDS[CHECKLIST]
     payloads = [(it, to_payload(it.to_clappia(), sel)) for it in items if it.idempotency_key not in existing]
     for _, p in payloads:
@@ -161,16 +182,20 @@ def _create_items(writer, items, existing, dry_run, rows):
             rows.append(("would create", target, detail))
             continue
         try:
-            rows.append(("created", target, writer.create(CHECKLIST, p)))
+            sid = writer.create(CHECKLIST, p)
+            rows.append(("created", target, sid))
             existing.add(it.idempotency_key)
+            rb.wrote(CHECKLIST, "Checklist item", sid, p)
         except ClappiaError as ex:
             rows.append(("error", target, str(ex)))
+    return _confirm(rb, rows)
 
 
 # ---------------------------------------------------------------- inject
 def run_inject(project: str, dry_run: bool = False, allow_live: bool = False, env: Optional[dict] = None,
                dotenv_path: Optional[Path] = DEFAULT_DOTENV,
-               client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None) -> int:
+               client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
+               sleep: Callable[[float], None] = time.sleep) -> int:
     """G1 checklist (core items + kickoff risks) from the live Project Tracker record into the Checklist app.
     Creates only missing idempotency_keys; writes nothing else."""
     out, cmd, pc = _out(out), "inject", project or ""
@@ -210,7 +235,8 @@ def run_inject(project: str, dry_run: bool = False, allow_live: bool = False, en
     print(f"apps: checklist={CHECKLIST} project_tracker={PROJECT_TRACKER} workplace={cfg.workplace_id}\n", file=out)
     rows = []
     try:
-        _create_items(GuardedWriter(client, "engine"), items, existing, dry_run, rows)
+        _create_items(GuardedWriter(client, "engine"), items, existing, dry_run, rows,
+                      read_back(client, pc, sleep, out))
     except WriteRefused as ex:
         print(f"{cmd} refused: {ex}. Nothing written.", file=out)
         return EXIT_REFUSED
@@ -323,7 +349,8 @@ def l8_ok(records: list) -> str:
 def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, allow_live: bool = False,
                env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
-               now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> int:
+               now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+               sleep: Callable[[float], None] = time.sleep) -> int:
     out, cmd, pc = _out(out), "status", project or ""
     if gate is not None and gate not in GATE_LABELS:
         print(f"{cmd} refused: --gate {gate!r} is not supported (supported: {', '.join(GATE_LABELS)}). "
@@ -384,6 +411,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
 
     rows, writer, ts = [], GuardedWriter(client, "engine"), utc_stamp(now())
     upd = "would update" if dry_run else "updated"
+    rb = read_back(client, pc, sleep, out)
 
     def write(app, rec, wanted, label_, stamp=None) -> bool:
         """Edit only the fields that differ. True if the record is now as wanted (or nothing to do)."""
@@ -413,6 +441,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
                 rows.append(("error", target, str(ex)))
             return False
         rows.append((upd, target, shown))
+        rb.wrote(app, label_, sid, diff, MULTI_SELECT.get(app, ()))
         return True
 
     if gate != current:
@@ -429,6 +458,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
         pt_ok = write(PROJECT_TRACKER, st.pt, pt_wanted, "Project Tracker", stamp="last_engine_run")
         _write_lab(st, pt_ok, checkpoint, write, rows)
         _write_query(st, pt_ok, cleared, write, rows)
+        _confirm(rb, rows)
 
     _render(rows, out, dry_run)
     return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK
@@ -516,7 +546,8 @@ def gate_of(label: str) -> Optional[str]:
 
 def run_carry_forward(project: str, gate: str, dry_run: bool = False, allow_live: bool = False,
                       env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
-                      client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None) -> int:
+                      client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
+                      sleep: Callable[[float], None] = time.sleep) -> int:
     """Create the carry-forward items of a gate that is already open. Idempotent; writes nothing else."""
     out, cmd, pc = _out(out), "carry-forward", project or ""
     if gate not in SUPPORTED_OPEN:
@@ -553,7 +584,7 @@ def run_carry_forward(project: str, gate: str, dry_run: bool = False, allow_live
     rows = []
     try:
         _create_items(GuardedWriter(client, "engine"), items, {r.get("idempotency_key") for r in st.records},
-                      dry_run, rows)
+                      dry_run, rows, read_back(client, pc, sleep, out))
     except WriteRefused as ex:
         print(f"{cmd} refused: {ex}. Nothing written.", file=out)
         return EXIT_REFUSED
@@ -565,7 +596,8 @@ def run_carry_forward(project: str, gate: str, dry_run: bool = False, allow_live
 def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bool = False,
                   skip_precondition: bool = False, env: Optional[dict] = None,
                   dotenv_path: Optional[Path] = DEFAULT_DOTENV,
-                  client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None) -> int:
+                  client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
+                  sleep: Callable[[float], None] = time.sleep) -> int:
     """Open G2: create the G2 core items from the live Project Tracker record and the carry-forward items from
     G1 conditions, then sg_current_gate."""
     out, cmd, pc = _out(out), "open-gate", project or ""
@@ -611,21 +643,24 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
     for n in notes:
         print(f"  note: {n}", file=out)
     rows = []
-    writer = GuardedWriter(client, "engine")
+    writer, rb = GuardedWriter(client, "engine"), read_back(client, pc, sleep, out)
     existing = {r.get("idempotency_key") for r in st.records}
     target = f"Project Tracker {st.pt.get('submissionId', '')}"
     wanted = to_payload({PT_GATE: GATE_LABELS[gate]}, SELECT_FIELDS[PROJECT_TRACKER])
     try:
         writer.check("edit", PROJECT_TRACKER, wanted)
-        _create_items(writer, items, existing, dry_run, rows)
+        visible = _create_items(writer, items, existing, dry_run, rows, rb)
     except WriteRefused as ex:
         print(f"{cmd} refused: {ex}. Nothing written.", file=out)
         return EXIT_REFUSED
 
-    # sg_current_gate only after every item write succeeded (never G2 with incomplete items).
+    # sg_current_gate only after every item write succeeded and is visible (never G2 with incomplete items).
     errors = sum(1 for s, _, _ in rows if s == "error")
     diff = changed(st.pt.get("submissionFieldValues") or {}, wanted)
-    if errors:
+    if not visible:
+        rows.append(("skipped", target, f"{PT_GATE} not changed: written items not visible yet; re-run open-gate "
+                                        "once they are"))
+    elif errors:
         rows.append(("skipped", target, f"{PT_GATE} not changed: {errors} earlier write error(s); re-run open-gate"))
     elif not diff:
         rows.append(("skipped", target, f"{PT_GATE} already {GATE_LABELS[gate]}"))
@@ -637,17 +672,18 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
             try:
                 writer.edit(PROJECT_TRACKER, st.pt.get("submissionId", ""), diff)
                 rows.append(("updated", target, detail))
+                rb.wrote(PROJECT_TRACKER, "Project Tracker", st.pt.get("submissionId", ""), diff)
             except ClappiaError as ex:
                 rows.append(("skipped" if _is_end_app_error(ex) else "error", target,
                              f"End Application N/A quirk on project {pc}; not written" if _is_end_app_error(ex)
                              else str(ex)))
+            _confirm(rb, rows)
     _render(rows, out, dry_run)
     return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK
 
 
 # ---------------------------------------------------------------- seed-fx (test only)
 PT_SID_PLACEHOLDER = "$pt_submission_id"  # fixture lab_scale.get_data_f_1: replaced by the PT record found
-READBACK_TRIES, READBACK_WAIT_S = 6, 2.0   # Lab Scale read-back after create (project_fo fills late)
 
 
 def seed_problems(data: dict) -> list:
@@ -695,6 +731,14 @@ def flat_cells(raw) -> list:
     """A risk field as one text cell per copy, from the read form (flat) or the write form (nested)."""
     raw = raw if isinstance(raw, list) else ([] if raw is None else [raw])
     return [value(x) if isinstance(x, list) else ("" if x is None else str(x)) for x in raw]
+
+
+def seed_differs(stored: dict, wanted: dict, multi=()) -> dict:
+    """changed(), with the risk section compared cell by cell (written nested, read flat)."""
+    diff = changed(stored, {k: v for k, v in wanted.items() if k not in PT_RISK_FIELDS}, multi)
+    diff.update({k: v for k, v in wanted.items()
+                 if k in PT_RISK_FIELDS and flat_cells(stored.get(k)) != flat_cells(v)})
+    return diff
 
 
 def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
@@ -756,7 +800,7 @@ def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
         diff.update(risk_wanted)  # every risk field together: copies stay aligned
 
     print(f"{cmd} {pc} (crams, TEST ONLY): Project Tracker {sid}, {len(data['risks'])} risk copies", file=out)
-    rows = []
+    rows, rb = [], read_back(client, pc, sleep, out)
     create, upd = ("would create", "would update") if dry_run else ("created", "updated")
     target = f"Project Tracker {sid}"
     pt_written = False
@@ -769,8 +813,10 @@ def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
             writer.edit(PROJECT_TRACKER, sid, diff)
             rows.append((upd, target, f"fields {sorted(diff)}"))
             pt_written = True
+            rb.wrote(PROJECT_TRACKER, "Project Tracker", sid, diff, MULTI_SELECT[PROJECT_TRACKER], seed_differs)
         except ClappiaError as ex:
             rows.append(("error", target, str(ex)))
+        _confirm(rb, rows)
 
     target = "Lab Scale"
     if len(lab) > 1:
@@ -784,15 +830,18 @@ def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
             new = writer.create(LAB_SCALE, ls_wanted)
             # Clappia fills project_fo from the lookup a moment AFTER the create returns (seen live 2026-12-11:
             # an immediate read found nothing, a later one found the record). Read only; never re-create.
-            for attempt in range(READBACK_TRIES):
-                ids = [b.get("submissionId", "") for b in client.get_submissions(LAB_SCALE, {LS_KEY: pc})]
-                if ids:
-                    break
-                sleep(READBACK_WAIT_S)
-            if ids == [new]:
-                rows.append((create, f"{target} {new}", f"read back by {LS_KEY}={pc}: exactly 1 record"))
+            # The lookup is not compared: it reads back as a label, not the ID written (seen live 2026-12-16).
+            # Being found by project_fo proves it.
+            rb.wrote(LAB_SCALE, target, new, {k: v for k, v in ls_wanted.items() if k != LS_LOOKUP})
+            if not _confirm(rb, rows):
+                rows.append((create, f"{target} {new}", "accepted by Clappia, not read back"))
             else:
-                rows.append(("error", f"{target} {new}", f"read back by {LS_KEY}={pc} found {ids}; expected [{new!r}]"))
+                ids = [b.get("submissionId", "") for b in client.get_submissions(LAB_SCALE, {LS_KEY: pc})]
+                if ids == [new]:
+                    rows.append((create, f"{target} {new}", f"read back by {LS_KEY}={pc}: exactly 1 record"))
+                else:
+                    rows.append(("error", f"{target} {new}",
+                                 f"read back by {LS_KEY}={pc} found {ids}; expected [{new!r}]"))
         except ClappiaError as ex:
             rows.append(("error", target, f"create rejected (not retried, no dummy files uploaded): {ex}"))
 

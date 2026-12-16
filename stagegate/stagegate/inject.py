@@ -2,7 +2,8 @@
 
 Order: Project Master (match project_code; create if missing, NEVER edited once it exists: people own
 its people_fields, status owns its system_fields) -> Gate Items (create only missing idempotency_keys)
--> G1 Gate Decision (create if missing). Safe to re-run.
+-> G1 Gate Decision (create if missing) -> read-back until every created record is visible (readback.py).
+Safe to re-run.
 
 --dry-run makes NO network calls at all (not even reads): it shows what a run against
 empty apps would create. Live runs need SG_ENABLED=true, CLAPPIA_API_KEY and CLAPPIA_USER_EMAIL.
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -18,6 +20,7 @@ from stagegate.clappia import (DEFAULT_DOTENV, ClappiaClient, ClappiaError, Conf
                                same_value)
 from stagegate.engine import build_checklist, load_library, multi_select_fields, routing_fields
 from stagegate.pilot import planned_violations, refuse
+from stagegate.readback import TARGET, ReadBack
 
 TEST_PREFIX = "FX-"
 GATE = "G1"
@@ -90,6 +93,13 @@ def to_payload(data: dict, select_fields) -> dict:
     return out
 
 
+def read_back(client, cfg: Config, pc: str, sleep, out) -> ReadBack:
+    """ReadBack over the SG-TEST apps, read by project_code as every command reads them."""
+    return ReadBack({app: (lambda app=app: client.get_submissions(app, {"project_code": pc}))
+                     for app in (cfg.app_project_master, cfg.app_gate_items, cfg.app_gate_decision)},
+                    _changed, sleep, out)
+
+
 def load_config(env: Optional[dict], dotenv_path: Optional[Path]) -> Config:
     """env=None: real environment plus .env (tests pass an explicit dict and never touch .env)."""
     if env is None:
@@ -116,7 +126,7 @@ def guard_project(pc: str, allow_live: bool, out) -> bool:
 def run_inject(fixture: str, dry_run: bool = False, allow_live: bool = False,
                env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                client_factory: Callable[[Config], ClappiaClient] = ClappiaClient,
-               out=sys.stdout) -> int:
+               out=sys.stdout, sleep: Callable[[float], None] = time.sleep) -> int:
     cfg = load_config(env, dotenv_path)
     if not guard_enabled(cfg, "inject", out):
         return EXIT_REFUSED
@@ -163,6 +173,7 @@ def run_inject(fixture: str, dry_run: bool = False, allow_live: bool = False,
         print(f"Missing config for a live run: {', '.join(missing)}. Nothing done.", file=out)
         return EXIT_REFUSED
     client = client_factory(cfg)
+    rb = read_back(client, cfg, pc, sleep, out)
 
     # 1. Project Master. If we can't read it, stop: everything downstream keys off it.
     #    Missing -> create with the fixture's people_fields. Existing -> NEVER edited: people own those
@@ -175,6 +186,8 @@ def run_inject(fixture: str, dry_run: bool = False, allow_live: bool = False,
         if not found:
             sid = client.create_submission(cfg.app_project_master, pm_payload)
             summ.add("created", f"Project Master {pc}", sid)
+            rb.wrote(cfg.app_project_master, "Project Master", sid, pm_payload,
+                     multi_select_fields(lib.settings, "project_master"))
         else:
             sid = found[0].get("submissionId", "")
             # Compared in payload form, so values the fixture leaves empty are never reported; against the
@@ -205,9 +218,11 @@ def run_inject(fixture: str, dry_run: bool = False, allow_live: bool = False,
                 summ.add("skipped", f"Gate Item {key}", "already exists")
                 continue
             try:
-                sid = client.create_submission(cfg.app_gate_items, to_payload(it.to_clappia(), sel_gi))
+                payload = to_payload(it.to_clappia(), sel_gi)
+                sid = client.create_submission(cfg.app_gate_items, payload)
                 existing.add(key)
                 summ.add("created", f"Gate Item {key}", sid)
+                rb.wrote(cfg.app_gate_items, "Gate Item", sid, payload)
             except ClappiaError as ex:
                 summ.add("error", f"Gate Item {key}", str(ex))
 
@@ -220,10 +235,17 @@ def run_inject(fixture: str, dry_run: bool = False, allow_live: bool = False,
         if found:
             summ.add("skipped", target, f"{found[0].get('submissionId', '')} already exists")
         else:
-            summ.add("created", target, client.create_submission(cfg.app_gate_decision,
-                                                                 to_payload(decision, sel_gd)))
+            payload = to_payload(decision, sel_gd)
+            sid = client.create_submission(cfg.app_gate_decision, payload)
+            summ.add("created", target, sid)
+            rb.wrote(cfg.app_gate_decision, "Gate Decision", sid, payload)
     except ClappiaError as ex:
         summ.add("error", target, str(ex))
+
+    # 4. Done only when the next command's reads will see everything created here.
+    unseen = rb.confirm()
+    if unseen:
+        summ.add("error", TARGET, unseen)
 
     summ.render(out, dry_run=False)
     return EXIT_ERRORS if summ.count("error") else EXIT_OK
