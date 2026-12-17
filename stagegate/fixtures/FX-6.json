@@ -1,0 +1,57 @@
+{
+  "_expect": "crams test data for O459E6 (TEST O459 stage-gate molecule). seed-fx edits Project Tracker IPY22249462 only (roles, charter, 3 kickoff risks) and creates one Lab Scale record through its get_data_f_1 lookup ($pt_submission_id = the Project Tracker record found at run time; Clappia fills project_fo). inject then gives 16 G1 items: 13 core + DF-R5 (Critical, hard stop) + DF-G1 (Critical) + DF-R3 (Note)",
+  "profile": "crams",
+  "project_code": "O459E6",
+  "project_tracker": {
+    "sponsor_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "project_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "bd_poc_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "rd_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "chemist_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "analytical_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "procurement_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "process_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "pilot_lead_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "founder_approver_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "csio_approver_email": "aqeedat.kaur.sandhu@covvalent.com",
+    "stages_in_scope": ["Stage 1 – Lab and sample", "Stage 2 – Pilot"],
+    "baseline_route": "TEST route (stage-gate pilot)",
+    "objectives": "TEST objective: 50 g lab sample to spec",
+    "out_of_scope": "Stage 3 commercial",
+    "gmp_status": "Non-GMP",
+    "regulatory_note": "TEST note: EU precursor reagent in route",
+    "spec_document_link": "https://example.com/O459E6-spec.pdf",
+    "method_status": "To be agreed",
+    "assumptions": "TEST assumption: yield 62%",
+    "target_rmc_usd_kg": 42.5,
+    "deliverables": "50 g sample with CoA",
+    "stage_timeline": "12 weeks"
+  },
+  "risks": [
+    {
+      "risk_finding": "TEST: route uses benzene (ICH Q3C Class 1 solvent)",
+      "risk_rule": "DF-R5",
+      "risk_score": "5",
+      "risk_evidence": "https://example.com/O459E6-route-reagent-list",
+      "risk_confidence": "High"
+    },
+    {
+      "risk_finding": "TEST: reagent is an EU drug precursor (Cat 3)",
+      "risk_rule": "DF-G1",
+      "risk_score": "4",
+      "risk_evidence": "https://example.com/O459E6-EU-273-2004-annex",
+      "risk_confidence": "High"
+    },
+    {
+      "risk_finding": "TEST: route patent expires within 18 months of launch",
+      "risk_rule": "DF-R3",
+      "risk_score": "3",
+      "risk_evidence": "https://example.com/O459E6-patent-family-search",
+      "risk_confidence": "Medium"
+    }
+  ],
+  "lab_scale": {
+    "get_data_f_1": "$pt_submission_id",
+    "sg_enabled": "Yes"
+  }
+}
