@@ -4,8 +4,8 @@ Apps and field maps: stagegate/profiles.py. Every write goes through profiles.Gu
 allowlist per app; refused before the API call). Clappia is the source of truth: the project, its roles and
 its kickoff risks are read from the Project Tracker record; there is no fixture and no Gate Decision app.
 
-Guards, all before any API call: SG_ENABLED=true; the project code is in SG_TEST_CODES unless --allow-live
-(seed-fx: SG_TEST_CODES only, no override). After the reads, before any write: the Project Tracker record is
+Guards, all before any API call: SG_ENABLED=true; the project code is in data/sg_allowlist.txt (V4; --allow-live
+does not override it. seed-fx: SG_TEST_CODES instead). After the reads, before any write: the Project Tracker record is
 exactly one and has sg_enabled = Yes; the pilot allowlist covers the 11 role fields and every item
 owner/approver.
 
@@ -43,10 +43,11 @@ from stagegate.pilot import entry_violations, refuse
 from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, L8_ITEM, L8_OK_STATUSES, LAB_SCALE,
                                 LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, MULTI_SELECT, PQ_CATEGORY,
                                 PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED, PT_GATE,
-                                PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_QUERY_LINK, PT_RISK_FIELDS, PT_ROLE_FIELDS,
+                                PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_QUERY_LINK, PT_RISK_FIELDS, PT_ROLE_FIELDS,
                                 PT_SEND, PT_SWITCH, READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS,
                                 SELECT_FIELDS, STAGE_RANK, GuardedWriter, WriteRefused, changed, crams_settings,
-                                next_cleared, parse_test_codes, rfv, stage_rank, value)
+                                load_allowlist, next_cleared, parse_test_codes, rfv, split_baselined,
+                                stage_rank, value)
 from stagegate.readback import TARGET, ReadBack
 from stagegate.readiness import evaluate, experiments_may_start
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
@@ -69,25 +70,39 @@ def _out(out):
     return sys.stdout if out is None else out
 
 
-def guard_code(pc: str, cfg: Config, allow_live: bool, out, cmd: str) -> bool:
-    """crams project-code guard: exact match in SG_TEST_CODES, unless --allow-live."""
-    codes = parse_test_codes(cfg.test_codes)
+def guard_code(pc: str, cfg: Config, allow_live: bool, out, cmd: str, test_only: bool = False) -> bool:
+    """crams project-code guard: exact match in data/sg_allowlist.txt, with no override (--allow-live is for the
+    test profile). test_only (seed-fx): exact match in SG_TEST_CODES, so test data never reaches a real project."""
     if not pc:
         print(f"{cmd} refused: no project code. Nothing done.", file=out)
         return False
-    if pc in codes or allow_live:
+    if test_only:
+        codes = parse_test_codes(cfg.test_codes)
+        where = f"SG_TEST_CODES ({', '.join(sorted(codes)) or 'empty'})"
+    else:
+        codes = load_allowlist()
+        where = "data/sg_allowlist.txt" + ("" if codes else " (missing or empty)")
+    if pc in codes:
         return True
-    print(f"{cmd} refused: project code {pc!r} is not in SG_TEST_CODES ({', '.join(sorted(codes)) or 'empty'}). "
-          "Pass --allow-live to override. Nothing done.", file=out)
+    print(f"{cmd} refused: project code {pc!r} is not in {where}."
+          + (" --allow-live does not override this." if allow_live else "") + " Nothing done.", file=out)
     return False
 
 
-def _preflight(cmd, pc, allow_live, env, dotenv_path, out, allow_override=True):
+def guard_not_baselined(pm: dict, gate: str, pc: str, out, cmd: str) -> bool:
+    """A baselined gate (V4) has no checklist: never create one, and never move the project back to it."""
+    if gate not in split_baselined(pm.get(PT_BLOCKERS, ""))[0]:
+        return True
+    print(f"{cmd} refused: {gate} is baselined for {pc}; it gets no checklist items. Nothing written.", file=out)
+    return False
+
+
+def _preflight(cmd, pc, allow_live, env, dotenv_path, out, test_only=False):
     """Config + every guard that needs no API call. Returns cfg or None (refused, message printed)."""
     cfg = load_config(env, dotenv_path)
     if not guard_enabled(cfg, cmd, out):
         return None
-    if not guard_code(pc, cfg, allow_live and allow_override, out, cmd):
+    if not guard_code(pc, cfg, allow_live, out, cmd, test_only):
         return None
     missing = cfg.missing_for_live()
     if missing:
@@ -192,6 +207,15 @@ def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack) -> bool:
 
 
 # ---------------------------------------------------------------- inject
+def inject_items(rec: dict, pm: dict, pc: str, lib) -> tuple:
+    """(items, import log, skipped-risk messages): the G1 core items + kickoff risks of a Project Tracker record.
+    Raises RiskShapeError if the risk section cannot be read."""
+    sidecar, risk_problems = sidecar_from(pc, rec.get("submissionId", ""), rec.get("submissionFieldValues") or {},
+                                          lib.rules)
+    items, log = build_checklist(pm, sidecar, lib)
+    return items, log, risk_problems
+
+
 def run_inject(project: str, dry_run: bool = False, allow_live: bool = False, env: Optional[dict] = None,
                dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
@@ -216,13 +240,13 @@ def run_inject(project: str, dry_run: bool = False, allow_live: bool = False, en
         return EXIT_REFUSED
     rec = found[0]
     pm = engine_project(rec, pc)
+    if not guard_not_baselined(pm, "G1", pc, out, cmd):
+        return EXIT_REFUSED
     try:
-        sidecar, risk_problems = sidecar_from(pc, rec.get("submissionId", ""), rec.get("submissionFieldValues") or {},
-                                              lib.rules)
+        items, log, risk_problems = inject_items(rec, pm, pc, lib)
     except RiskShapeError as ex:
         print(f"{cmd} refused: {ex}. Nothing written.", file=out)
         return EXIT_REFUSED
-    items, log = build_checklist(pm, sidecar, lib)
     violations = entry_violations(role_entries(pc, pm) + item_entries(items), lib.settings)
     if violations:
         refuse(cmd, violations, out, nothing="Nothing written")
@@ -352,8 +376,8 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
                now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                sleep: Callable[[float], None] = time.sleep) -> int:
     out, cmd, pc = _out(out), "status", project or ""
-    if gate is not None and gate not in GATE_LABELS:
-        print(f"{cmd} refused: --gate {gate!r} is not supported (supported: {', '.join(GATE_LABELS)}). "
+    if gate is not None and gate not in PT_SEND:
+        print(f"{cmd} refused: --gate {gate!r} is not supported (supported: {', '.join(PT_SEND)}). "
               "Nothing done.", file=out)
         return EXIT_REFUSED
     cfg = _preflight(cmd, pc, allow_live, env, dotenv_path, out)
@@ -369,15 +393,17 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     if prob:
         print(f"{cmd} refused: {prob}. Nothing written.", file=out)
         return EXIT_REFUSED
-    if not st.records:
-        print(f"{cmd} {pc}: no checklist items found; run inject first. Nothing written.", file=out)
-        return EXIT_ERRORS
     label = st.pm.get(PT_GATE, "")
     current = LABEL_GATES.get(label)
     if current is None:
         print(f"{cmd} refused: Project Tracker {PT_GATE} {label!r} for {pc} is not one of "
               f"{sorted(k for k in LABEL_GATES if k)} (or empty). Nothing written.", file=out)
         return EXIT_REFUSED
+    if not st.records:
+        held = split_baselined(st.pm.get(PT_BLOCKERS, ""))[0]
+        print(f"{cmd} {pc}: no checklist items found; run {'baseline' if held else 'inject'} first. "
+              "Nothing written.", file=out)
+        return EXIT_ERRORS
     if st.cleared() not in STAGE_RANK:
         print(f"{cmd} refused: Project Tracker {PT_CLEARED} {st.cleared()!r} is not one of {list(STAGE_RANK)}. "
               "Nothing written.", file=out)
@@ -395,6 +421,11 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
         light, blockers = ev["traffic_light"], ev["blockers"]
     else:
         light, blockers = "Amber", "Awaiting: " + ", ".join(st.awaiting(gate))
+    baselined, baselined_text = split_baselined(st.pm.get(PT_BLOCKERS, ""))
+    if baselined:   # V4: the baselined gates stay in front of the open items
+        blockers = f"{baselined_text} | {blockers}"
+    # V4: a baselined gate has no items and counts as ready, else Clappia would block its hand-off toggle for good
+    ready = {g: "Yes" if g in baselined or st.items_closed(g) else "No" for g in READY_FIELD}
     cleared = next_cleared(st.cleared(), st.passed("G1"), st.passed("G2"))
     checkpoint = checkpoint_text(st, current)
     sel_pt = SELECT_FIELDS[PROJECT_TRACKER]
@@ -405,7 +436,8 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     print(f"  blockers: {blockers}", file=out)
     for g in ("G1", "G2"):
         state = "passed" if st.passed(g) else "missing: " + ", ".join(st.missing(g))
-        print(f"  {g}: items closed {'Yes' if st.items_closed(g) else 'No'}; {state}", file=out)
+        items = "baselined" if g in baselined else f"items closed {'Yes' if st.items_closed(g) else 'No'}"
+        print(f"  {g}: {items}; {state}", file=out)
     print(f"  stage cleared up to: {cleared}" + ("" if cleared == st.cleared() else f" (was {st.cleared()})"), file=out)
     print(f"  checkpoint: {checkpoint}", file=out)
 
@@ -452,8 +484,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
                                 "open_critical": ev["open_critical"], "open_standard": ev["open_standard"],
                                 "unacked_notes": ev["unacked_notes"], "sg_blockers": blockers,
                                 "checkpoint_status": checkpoint,
-                                READY_FIELD["G1"]: "Yes" if st.items_closed("G1") else "No",
-                                READY_FIELD["G2"]: "Yes" if st.items_closed("G2") else "No",
+                                **{READY_FIELD[g]: v for g, v in ready.items()},
                                 PT_CLEARED: cleared}, sel_pt)
         pt_ok = write(PROJECT_TRACKER, st.pt, pt_wanted, "Project Tracker", stamp="last_engine_run")
         _write_lab(st, pt_ok, checkpoint, write, rows)
@@ -623,6 +654,8 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
     if prob:
         print(f"{cmd} refused: {prob}. Nothing written.", file=out)
         return EXIT_REFUSED
+    if not guard_not_baselined(st.pm, gate, pc, out, cmd):
+        return EXIT_REFUSED
     prev = spec["previous"]
     passed = st.passed(prev)
     if not passed and not skip_precondition:
@@ -751,7 +784,7 @@ def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
     out, cmd = _out(out), "seed-fx"
     data = json.load(open(fixture, encoding="utf-8"))
     pc = data.get("project_code") or ""
-    cfg = _preflight(cmd, pc, False, env, dotenv_path, out, allow_override=False)
+    cfg = _preflight(cmd, pc, False, env, dotenv_path, out, test_only=True)
     if cfg is None:
         return EXIT_REFUSED
     probs = seed_problems(data)

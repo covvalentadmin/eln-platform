@@ -255,16 +255,16 @@ def test_parser_field_never_filled_reads_as_single_null():
 
 
 # ---------------------------------------------------------------- guards
-def test_code_not_in_test_codes_refused_before_any_call():
+def test_code_not_on_allowlist_refused_before_any_call():
     fake = world()
     code, out = call(crams.run_inject, fake, "O450E00")
-    assert code == EXIT_REFUSED and fake.calls == [] and "not in SG_TEST_CODES" in out
+    assert code == EXIT_REFUSED and fake.calls == [] and "not in data/sg_allowlist.txt" in out
 
 
-def test_allow_live_lets_other_codes_through_to_the_reads():
+def test_allow_live_does_not_override_the_allowlist():
     fake = world()
     code, out = call(crams.run_inject, fake, "O450E00", allow_live=True)
-    assert code == EXIT_REFUSED and "0 Project Tracker records for O450E00" in out and fake.writes() == []
+    assert code == EXIT_REFUSED and fake.calls == [] and "--allow-live does not override this" in out
 
 
 def test_sg_enabled_not_yes_refused_no_writes():

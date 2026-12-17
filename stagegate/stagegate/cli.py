@@ -1,6 +1,7 @@
 """stagegate CLI — v0.1. `preview` (offline dry run), `inject` (Clappia write), `status` (traffic light),
 `open-gate` (open G2 for a project that has passed G1), `seed-fx` (crams test data only),
-`carry-forward` (crams: condition items for a gate already open).
+`carry-forward` (crams: condition items for a gate already open), `baseline` (crams: start point of
+projects already running).
 
 --profile (V3): `test` (default) = the SG-TEST apps, unchanged; `crams` = the live CRAMS apps
 (stagegate/profiles.py), always with --project, never with a fixture."""
@@ -69,7 +70,7 @@ def main(argv=None) -> int:
     ij.add_argument("--project", help="Project code (crams profile only), e.g. O459E6")
     ij.add_argument("--dry-run", action="store_true", help="Show the plan; make no API calls at all")
     ij.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX- "
-                    "(crams: codes not in SG_TEST_CODES)")
+                    "(test profile only; crams: data/sg_allowlist.txt always applies)")
     st = sub.add_parser("status", help="Compute a gate's traffic light from Clappia and write it back")
     st.add_argument("fixture", nargs="?", help="Fixture JSON (project_code is read from it)")
     st.add_argument("--project", help="Project code, e.g. FX-1 (instead of a fixture)")
@@ -95,8 +96,15 @@ def main(argv=None) -> int:
     cf.add_argument("--project", required=True, help="Project code, e.g. O459E6")
     cf.add_argument("--gate", required=True, help="Gate the items go to; only G2 is supported")
     cf.add_argument("--dry-run", action="store_true", help="READS Clappia but writes nothing; prints the plan")
-    cf.add_argument("--allow-live", action="store_true", help="Allow codes not in SG_TEST_CODES")
-    for sp in (ij, st, og, sf, cf):
+    cf.add_argument("--allow-live", action="store_true", help="No effect: data/sg_allowlist.txt always applies")
+    bl = sub.add_parser("baseline", help="crams: put running projects at the gate their status category implies "
+                        "(dry run unless --live)")
+    mode = bl.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="READS Clappia but writes nothing (the default)")
+    mode.add_argument("--live", action="store_true", help="Write to Clappia")
+    bl.add_argument("--codes", metavar="FILE", help="Only these project codes, one per line (default: all of "
+                    "data/sg_allowlist.txt; codes not in it are skipped)")
+    for sp in (ij, st, og, sf, cf, bl):
         sp.add_argument("--profile", choices=PROFILES, default=DEFAULT_PROFILE,
                         help="App set: test = SG-TEST apps (default), crams = live CRAMS apps")
     a = p.parse_args(argv)
@@ -105,6 +113,8 @@ def main(argv=None) -> int:
         sf.error("seed-fx is for the crams profile only: pass --profile crams")
     if a.cmd == "carry-forward" and not crams:
         cf.error("carry-forward is for the crams profile only: pass --profile crams")
+    if a.cmd == "baseline" and not crams:
+        bl.error("baseline is for the crams profile only: pass --profile crams")
     if a.cmd in ("inject", "status") and crams and (a.fixture or not a.project):
         (ij if a.cmd == "inject" else st).error("the crams profile takes --project, never a fixture")
     if a.cmd == "inject" and not crams and (a.project or not a.fixture):
@@ -114,6 +124,9 @@ def main(argv=None) -> int:
     try:
         if crams:
             from stagegate import crams as cr
+            if a.cmd == "baseline":
+                from stagegate.baseline import run_baseline
+                return run_baseline(live=a.live, codes_file=a.codes)
             if a.cmd == "inject":
                 return cr.run_inject(a.project, dry_run=a.dry_run, allow_live=a.allow_live)
             if a.cmd == "status":
