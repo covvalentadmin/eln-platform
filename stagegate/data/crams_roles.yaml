@@ -27,6 +27,11 @@ project_lead:
   P124E3: anshul.joshi@covvalent.com
   O020E01: anshul.joshi@covvalent.com
   O110E0: siddharth.madhwal@covvalent.com
+  H002E00: siddharth.madhwal@covvalent.com
+  H003E2: siddharth.madhwal@covvalent.com
+  O424E00: siddharth.madhwal@covvalent.com
+  H001E09: siddharth.madhwal@covvalent.com
+  H000E03: siddharth.madhwal@covvalent.com
 done_by_fields:
   Costing: rd_lead_email          # L-7: Devendar does and signs it; the finance email is a Clappia workflow
   Costing owner: rd_lead_email
