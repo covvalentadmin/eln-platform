@@ -20,6 +20,9 @@ data/clappia_signers.txt can sign gets its gate fields and role fields only (and
 could not follow). A later run creates the items once that is fixed.
 
 Re-runs: existing items are skipped by idempotency_key; a project that has moved on is reported, never moved back.
+One exception, "resume: half-finished baseline": items created but the Project Tracker edit failed. Resumed only if
+the gate fields are still G1 Proposal / Proposal, sg_blockers is empty, every existing item is in this run's plan and
+none has been acted on (resume_problem); otherwise the project is skipped as moved on.
 Write order: items, read back, then the gate fields and role fields in one edit (the role fields re-checked empty
 just before it), read back.
 """
@@ -117,6 +120,7 @@ class Plan:
     fills: dict = dataclasses.field(default_factory=dict)    # role fields filled (create-only), chemist included
     roles: list = dataclasses.field(default_factory=list)    # signoff.Signoff per REPORT_ROLES
     chemist: str = ""                                        # chemist source, as reported
+    resume: bool = False                                     # finishing a half-finished baseline (V4.1)
 
     @property
     def confirm_chemist(self) -> bool:
@@ -135,6 +139,49 @@ def moved_on(pm: dict, start: StartPoint, has_items: bool) -> str:
             f"{', with checklist items' if has_items else ''}; not moved")
 
 
+# ---------------------------------------------------------------- resume (V4.1)
+# A baseline that created its items but whose Project Tracker edit then failed (e.g. Clappia rejecting an old,
+# unrelated dropdown value on the record) leaves items on a project still at Clappia's defaults. moved_on() calls
+# that "moved on"; it is resumed only if nothing can have happened since: see resume_problem().
+RESUME = "resume: half-finished baseline"
+DEFAULT_GATE, DEFAULT_CLEARED = GATE_LABELS["G1"], "Proposal"     # Clappia's defaults for an untouched record
+UNTOUCHED_STATUSES = frozenset({"", "Open", "Awaiting decision", "Awaiting acknowledgement"})   # item_status formula
+ACTION_FIELDS = ("decision", "ack_decision", "evidence_url", "approver_signature", "na_reason", "conditions")
+
+
+def gate_fields_default(pm: dict) -> bool:
+    """sg_current_gate / sg_cleared_stage still G1 Proposal / Proposal and sg_blockers empty."""
+    return (pm.get(PT_GATE, "") == DEFAULT_GATE and pm.get(PT_CLEARED, "") == DEFAULT_CLEARED
+            and not pm.get(PT_BLOCKERS, "").strip())
+
+
+def touched(r: dict) -> str:
+    """Why a Checklist record (rfv) shows someone has acted on it; "" if untouched."""
+    if r.get("ticked", "") not in ("", "No"):
+        return f"ticked {r['ticked']!r}"
+    for f in ACTION_FIELDS:
+        if r.get(f, "").strip():
+            return f"{f} set"
+    if r.get("item_status", "") not in UNTOUCHED_STATUSES:
+        return f"item_status {r['item_status']!r}"
+    return ""
+
+
+def resume_problem(pm: dict, raw: list, plan_keys: set) -> str:
+    """"" if a project with checklist items is a half-finished baseline to resume, else why not. ALL must hold:
+    gate fields still Clappia's defaults, sg_blockers empty; every existing item is in this run's plan; none touched."""
+    if not gate_fields_default(pm):
+        return "gate fields are not Clappia's defaults"
+    for r in raw:
+        key = r.get("idempotency_key", "")
+        if key not in plan_keys:
+            return f"item {key or r.get('item_id', '?')} is not in this run's plan"
+        why = touched(r)
+        if why:
+            return f"item {key} has been acted on ({why})"
+    return ""
+
+
 def plan_project(client, pc: str, ctx: Context) -> Plan:
     """Reads Project Tracker (by code_proj), the Checklist app and the ELN. Writes nothing."""
     lib, p = ctx.lib, Plan(pc)
@@ -149,10 +196,12 @@ def plan_project(client, pc: str, ctx: Context) -> Plan:
     if start is None:
         p.skip = f"no start point for category {p.category!r}"
         return p
-    records = signed_records([rfv(s) for s in client.get_submissions(CHECKLIST, {"project_code": pc})])
+    raw = [rfv(s) for s in client.get_submissions(CHECKLIST, {"project_code": pc})]
+    records = signed_records(raw)
     p.existing = {r.get("idempotency_key") for r in records}
     p.skip = moved_on(pm, start, bool(records))
-    if p.skip:
+    resuming = bool(p.skip) and bool(records) and gate_fields_default(pm)   # decided once the plan is known
+    if p.skip and not resuming:
         return p
 
     fills = role_fills(pc, pm, ctx.roles)
@@ -185,6 +234,12 @@ def plan_project(client, pc: str, ctx: Context) -> Plan:
     except RiskShapeError as ex:
         p.skip, p.error = str(ex), True
         return p
+    if resuming:
+        why = resume_problem(pm, raw, {it.idempotency_key for it in items})
+        if why:
+            p.skip = f"{p.skip} ({why})"
+            return p
+        p.skip, p.resume = "", True
     p.items = missing
     problems = item_problems(missing)
     p.held = ["no Clappia signer for " + "; ".join(problems)] if problems else []
@@ -253,6 +308,9 @@ def report_plan(p: Plan, out) -> None:
         return
     s = p.start
     print(f"  start gate {s.gate} | cleared {s.cleared} | baselined: {baselined_text(s) or 'none'}", file=out)
+    if p.resume:
+        print(f"  {RESUME}: {len(p.existing)} item(s) already there, none acted on; gate fields still "
+              "Clappia's defaults", file=out)
     print("  roles (done by -> signer):", file=out)
     for r in p.roles:
         print(f"    {r.role:16} {r.shown()}", file=out)
@@ -290,7 +348,8 @@ def report_table(plans: list, out) -> None:
         items = 0 if p.held else len(p.items)
         held = len(p.items) if p.held else 0
         print(f"{p.pc:9} {p.start.gate:5} {items:>5} {'yes' if p.confirm_chemist and not p.held else '-':4} "
-              f"{held:>4} {_source(p):17} {', '.join(sorted(p.fills)) or '-'}", file=out)
+              f"{held:>4} {_source(p):17} {', '.join(sorted(p.fills)) or '-'}"
+              + (f"  [{RESUME}]" if p.resume else ""), file=out)
 
 
 def report_totals(plans: list, out) -> None:

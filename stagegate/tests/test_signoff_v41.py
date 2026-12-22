@@ -11,7 +11,7 @@ from stagegate import crams, eln
 from stagegate.baseline import Context, plan_project, apply_project, run_baseline
 from stagegate.clappia import ClappiaClient
 from stagegate.engine import Item, build_core_items
-from stagegate.inject import EXIT_OK
+from stagegate.inject import EXIT_ERRORS, EXIT_OK
 from stagegate.profiles import (BASELINE_ROLE_FILLS, CHECKLIST, CHECKLIST_FIELDS, PROJECT_TRACKER, fill_problems,
                                 write_problems)
 from stagegate.signoff import (CramsItem, assign_signers, display_name, load_roles, load_signers, record_problems,
@@ -280,3 +280,83 @@ def test_dry_run_table_and_totals(world):
     assert lines["P1"][:6] == ["P1", "G2", "18", "yes", "0", "ELN"]
     assert lines["P2"][:6] == ["P2", "G3", "0", "-", "0", "none"]
     assert "C0-0 confirm-chemist items: 1;" in out and "  G2: 1 project(s), 18 item(s) to create, 0 item(s) held" in out
+
+
+# ---------------------------------------------------------------- resume a half-finished baseline
+REJECT = ('HTTP 400: {"error":"Invalid option: \\"Not Applicable\\" is not a valid choice for field '
+          '\\"Certification requirements(certificat)\\""}')
+EDIT = ("/submissions/edit", PROJECT_TRACKER)
+
+
+def half_finished(world):
+    """As P023E2 / O020E01 on 22 Dec: 18 items created, then Clappia rejected the Project Tracker edit."""
+    fake = world(project("P1", "Lab Sample", roles=False, sg_current_gate="G1 Proposal", sg_cleared_stage="Proposal"))
+    fake.fail[EDIT] = REJECT
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
+    assert code == EXIT_ERRORS and len(fake.creates(CHECKLIST)) == 18 and "Not Applicable" in out
+    v = pt(fake, "P1")
+    assert (v["sg_current_gate"], v["sg_cleared_stage"], v["chemist_email"]) == ("G1 Proposal", "Proposal", "")
+    del fake.fail[EDIT]
+    return fake
+
+
+def test_half_finished_baseline_is_resumed(world):
+    fake = half_finished(world)
+    n, w = len(fake.creates()), len(fake.writes())
+    code, out, _ = _run(fake, live=False, e=StubEln({"P1": ATUL_ROWS}))
+    assert code == EXIT_OK and len(fake.writes()) == w                                   # dry run: no write
+    assert "  resume: half-finished baseline: 18 item(s) already there" in out and "items to create: 0\n" in out
+    assert "chemist: ELN: Atul Nipate" in out
+    assert "[resume: half-finished baseline]" in out
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
+    v = pt(fake, "P1")
+    assert code == EXIT_OK and len(fake.creates()) == n                                  # nothing created twice
+    assert (v["sg_current_gate"], v["sg_cleared_stage"], v["sg_blockers"]) == ("G2 Sample", "Lab Sample",
+                                                                               "G1: baselined 16 Dec")
+    assert v["chemist_email"] == ATUL and v["sponsor_email"] == SANCHIT and v["project_lead_email"] == RUPALI
+    m = len(fake.writes())
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))                              # done: nothing more
+    assert code == EXIT_OK and len(fake.writes()) == m and "resume" not in out
+
+
+def test_ticked_no_is_still_untouched(world):
+    fake = half_finished(world)
+    tc.item(fake, "L-2")["ticked"] = ["No"]
+    code, out, _ = _run(fake, live=False, e=StubEln({"P1": ATUL_ROWS}))
+    assert code == EXIT_OK and "[resume: half-finished baseline]" in out
+
+
+@pytest.mark.parametrize("item_id,field,val", [
+    ("L-2", "ticked", "Yes"), ("L-1", "decision", "Approve"), ("C0-2", "ack_decision", "Taken into account"),
+    ("L-4", "evidence_url", "https://files.example/x.pdf"), ("L-5", "item_status", "Done")])
+def test_one_item_acted_on_is_skipped(world, item_id, field, val):
+    fake = half_finished(world)
+    tc.item(fake, item_id)[field] = [val]
+    n = len(fake.writes())
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
+    assert code == EXIT_OK and len(fake.writes()) == n
+    assert f"not moved (item P1|G2|{item_id} has been acted on (" in out and "resume" not in out
+
+
+def test_item_not_in_the_plan_is_skipped(world):
+    fake = half_finished(world)
+    fake.seed(CHECKLIST, {"project_code": "P1", "gate": "G2", "item_id": "X-9", "item_class": "Standard",
+                          "idempotency_key": "P1|G2|X-9"}, "IX9")
+    n = len(fake.writes())
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
+    assert code == EXIT_OK and len(fake.writes()) == n and "item P1|G2|X-9 is not in this run's plan" in out
+    code, out, _ = _run(half_finished(world), e=StubEln(fail=True))       # ELN down: the C0-0 there is not planned
+    assert "item P1|G2|C0-0 is not in this run's plan" in out and "resume" not in out
+
+
+@pytest.mark.parametrize("changes", [
+    {"sg_blockers": "G1: baselined 16 Dec"},
+    {"sg_current_gate": "G2 Sample"},
+    {"sg_cleared_stage": "Lab Sample"},
+    {"sg_current_gate": ""}])
+def test_gate_fields_not_default_is_skipped(world, changes):
+    fake = half_finished(world)
+    fake.rec(PROJECT_TRACKER, "PT-P1")["submissionFieldValues"].update({k: [v] for k, v in changes.items()})
+    n = len(fake.writes())
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
+    assert code == EXIT_OK and len(fake.writes()) == n and "not moved" in out and "resume" not in out
