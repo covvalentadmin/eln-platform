@@ -16,6 +16,8 @@ Branch: `feature/stage-gate`. No Azure, no ELN, no SharePoint integration in v0.
 | `stagegate/cli.py` | `preview`, `inject`; `status` (Day 4) |
 | `stagegate/clappia.py` | Thin stdlib client: create / edit / getSubmissions (`x-api-key` auth), tiny `.env` loader |
 | `stagegate/readback.py` | Read-after-write check: waits until written records are visible (V3.3) |
+| `stagegate/baseline.py` | crams `baseline`: start point of projects already running (V4) |
+| `data/sg_allowlist.txt` | The only project codes the crams profile may write to (V4) |
 | `stagegate/inject.py` | Idempotent write: Project Master upsert → missing Gate Items → G1 Gate Decision |
 | `fixtures/FX-{1,2,3}.json` | Clean / hazardous / blocked; role holders = pilot users |
 
@@ -51,14 +53,40 @@ python -m stagegate.cli status --project O459E6 --profile crams
 python -m stagegate.cli open-gate --project O459E6 --gate G2 --profile crams
 ```
 crams always takes `--project` (Clappia is the source of truth; no fixture). `--dry-run` reads but writes nothing.
-Guards: `SG_ENABLED=true`; the code must be in `SG_TEST_CODES` unless `--allow-live` (refused before any API
-call); the Project Tracker record must have sg_enabled = Yes; pilot allowlist on the 11 role fields and every item
+Guards: `SG_ENABLED=true`; the code must be in `data/sg_allowlist.txt` (`--allow-live` does not override it; refused
+before any API call; `seed-fx` uses `SG_TEST_CODES` instead, so test data never reaches a real project); the Project Tracker record must have sg_enabled = Yes; pilot allowlist on the 11 role fields and every item
 owner/approver. Never creates or deletes Project Tracker / Lab Scale / Project Query records (seed-fx's one Lab
 Scale create excepted), never writes end_applic_1, Project Tracker sg_enabled or any Send to / Send for field.
 Kickoff risks come from the Project Tracker repeating section (`stagegate/risks.py`); the row's stage is the
 rule's `stage` in `data/flag_rules_g1.yaml`, unknown rules are skipped and reported.
 G1 Green = all G1 items closed + send_to_rd = Yes + Lab Scale ownership_accepted = Accepted;
 G2 Green = all G2 items closed + send_to_pilot = Yes. sg_cleared_stage never moves backwards.
+
+## Baseline (V4)
+
+Puts projects that were already running at the gate their `current_st_2` implies. Dry run unless `--live`.
+```
+python -m stagegate baseline --profile crams                             # dry run, every code in data/sg_allowlist.txt
+python -m stagegate baseline --profile crams --codes codes.txt --live    # write, only these codes
+```
+| current_st_2 (any case) | Current gate | Stage cleared | Baselined | Checklist created |
+|---|---|---|---|---|
+| Proposal | G1 | Proposal | none | G1 |
+| Lab Sample, Sample | G2 | Lab Sample | G1 | G2 |
+| Pilot Batch | G3 | Pilot Batch | G1, G2 | none (G3 template: V5) |
+| Campaign | G3 | Campaign | G1, G2 | none |
+| anything else | skipped | | | |
+
+- Writes only sg_current_gate, sg_cleared_stage, sg_blockers, sg_g1_ready, sg_g2_ready and new checklist items.
+  sg_enabled is shown, not required: baseline a project before switching it on. Every other command still needs sg_enabled = Yes.
+- Baselined gates are named at the start of sg_blockers (`G1: baselined 16 Dec | ...`); `status` keeps that text, and
+  `inject` / `open-gate` refuse to create items for such a gate.
+- A baselined gate counts as ready (sg_g1_ready / sg_g2_ready = Yes) in `baseline` and `status`, so Clappia does not
+  block its hand-off toggle. The current gate stays No until its items are closed.
+- Items are held (gate fields only) while an item's owner or approver has no email after the `data/settings.yaml`
+  fallbacks, or while an email is not on `pilot_allowlist`. Run it again once fixed: the missing items are created.
+- Re-runs create nothing twice and never move a project that has already moved on.
+- `status` refuses G3 projects until V5.
 
 ## Read-after-write check (V3.3)
 

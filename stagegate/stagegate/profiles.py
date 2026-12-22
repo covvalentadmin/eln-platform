@@ -9,11 +9,15 @@ crams rules:
   - never create or delete a Project Tracker, Lab Scale or Project Query record (the one exception:
     `seed-fx` creates one Lab Scale record for a code in SG_TEST_CODES)
   - never write end_applic_1, never write Project Tracker sg_enabled, never write a Send to / Send for field
-  - project codes must be in SG_TEST_CODES (.env, comma-separated exact codes) unless --allow-live
+  - project codes must be in data/sg_allowlist.txt (V4; --allow-live does not override it)
+  - seed-fx writes test data, so it stays on SG_TEST_CODES (.env, comma-separated exact codes)
 """
 from __future__ import annotations
 
 import copy
+import re
+from dataclasses import dataclass
+from pathlib import Path
 
 PROFILES = ("test", "crams")
 DEFAULT_PROFILE = "test"
@@ -49,11 +53,33 @@ PT_SEND = {"G1": "send_to_rd", "G2": "send_to_pilot"}   # read only: the people'
 PT_MARKER = {"G1": "task_for_r_1", "G2": "task_for_p"}
 PT_QUERY_LINK = "@get_data_f"                           # Project Query submission ID
 PT_GATE, PT_CLEARED = "sg_current_gate", "sg_cleared_stage"
-GATE_LABELS = {"G1": "G1 Proposal", "G2": "G2 Sample"}
+PT_CATEGORY, PT_BLOCKERS = "current_st_2", "sg_blockers"
+GATE_LABELS = {"G1": "G1 Proposal", "G2": "G2 Sample", "G3": "G3 Pilot"}
 LABEL_GATES = {"": "G1", "G1 Proposal": "G1", "G2 Sample": "G2"}
 STAGE_RANK = {"Proposal": 1, "Lab Sample": 2, "Pilot Batch": 3, "Campaign": 4}  # anything else: 1
 CLEARED_BY_GATE = {"G1": "Lab Sample", "G2": "Pilot Batch", "G3": "Campaign"}
 READY_FIELD = {"G1": "sg_g1_ready", "G2": "sg_g2_ready"}
+
+
+@dataclass(frozen=True)
+class StartPoint:
+    """Where `baseline` (V4) puts a project that is already running."""
+    gate: str
+    cleared: str               # sg_cleared_stage
+    baselined: tuple = ()      # earlier gates: marked in sg_blockers, no checklist items
+    checklist: bool = True     # False: the gate has no template yet (G3 comes in V5)
+
+
+BASELINED = "baselined 16 Dec"
+# Project Tracker current_st_2, trimmed and casefolded. Any other category is skipped.
+START_POINTS = {
+    "proposal": StartPoint("G1", "Proposal"),
+    "lab sample": StartPoint("G2", "Lab Sample", ("G1",)),
+    "sample": StartPoint("G2", "Lab Sample", ("G1",)),
+    "pilot batch": StartPoint("G3", "Pilot Batch", ("G1", "G2"), checklist=False),
+    # cleared "Campaign", not "Pilot Batch": sg_stage_guard blocks every save of a record past its cleared stage
+    "campaign": StartPoint("G3", "Campaign", ("G1", "G2"), checklist=False),
+}
 
 # ---------------------------------------------------------------- Lab Scale / Project Query field map
 LS_KEY, LS_OWNERSHIP, LS_L8 = "project_fo", "ownership_accepted", "sg_l8_ok"
@@ -74,6 +100,7 @@ PT_WRITES = frozenset({"sg_current_gate", "traffic_light", "open_critical", "ope
                        "last_engine_run"})
 LS_WRITES = frozenset({"sg_enabled", "checkpoint_status", "sg_l8_ok"})
 PQ_WRITES = frozenset({"sg_enabled", "sg_cleared_stage"})
+BASELINE_PT_WRITES = frozenset({PT_GATE, PT_CLEARED, PT_BLOCKERS, *READY_FIELD.values()})
 SEED_PT_WRITES = frozenset(PT_ROLE_FIELDS + PT_CHARTER_FIELDS + PT_RISK_FIELDS)
 SEED_LS_CREATE = frozenset({"get_data_f_1", "sg_enabled"})
 
@@ -83,10 +110,13 @@ ALLOWED = {
     ("engine", "edit", PROJECT_TRACKER): PT_WRITES,
     ("engine", "edit", LAB_SCALE): LS_WRITES,
     ("engine", "edit", PROJECT_QUERY): PQ_WRITES,
+    ("baseline", "create", CHECKLIST): CHECKLIST_FIELDS,
+    ("baseline", "edit", PROJECT_TRACKER): BASELINE_PT_WRITES,
     ("seed", "edit", PROJECT_TRACKER): SEED_PT_WRITES,
     ("seed", "create", LAB_SCALE): SEED_LS_CREATE,
 }
-NEVER_WRITE = frozenset({"end_applic_1"})       # any app, any mode
+# Any app, any mode: End Application, the hand-off workflow markers, the status category and status.
+NEVER_WRITE = frozenset({"end_applic_1", "task_for_r_1", "task_for_p", "current_st_2", "current_st_3"})
 PT_NEVER_WRITE = frozenset({PT_SWITCH})         # Project Tracker sg_enabled
 NEVER_PREFIXES = ("send_to", "send_for")        # the people's Send to / Send for toggles
 
@@ -142,7 +172,7 @@ class GuardedWriter:
     """The only way crams code writes. check() raises WriteRefused before the client is touched."""
 
     def __init__(self, client, mode: str):
-        if mode not in ("engine", "seed"):
+        if mode not in ("engine", "seed", "baseline"):
             raise ValueError(f"unknown write mode {mode!r}")
         self.client, self.mode = client, mode
 
@@ -163,6 +193,39 @@ class GuardedWriter:
 def parse_test_codes(raw: str) -> frozenset:
     """SG_TEST_CODES: comma-separated exact project codes (blanks ignored)."""
     return frozenset(c.strip() for c in (raw or "").split(",") if c.strip())
+
+
+ALLOWLIST_PATH = Path(__file__).resolve().parent.parent / "data" / "sg_allowlist.txt"
+
+
+def read_codes(path) -> list:
+    """Project codes from a text file: one per line, # comments and blank lines ignored, duplicates dropped, file
+    order kept. UTF-8, or UTF-16 with a BOM (PowerShell 5.1 can write either)."""
+    raw = Path(path).read_bytes()
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+    codes = (line.split("#", 1)[0].strip() for line in text.splitlines())
+    return list(dict.fromkeys(c for c in codes if c))
+
+
+def load_allowlist() -> list:
+    """The codes crams commands may write to (V4). A missing file allows nothing."""
+    return read_codes(ALLOWLIST_PATH) if ALLOWLIST_PATH.is_file() else []
+
+
+_BASELINED_PART = re.compile(r"(G[1-4]): baselined \S.*")
+
+
+def split_baselined(blockers: str) -> tuple:
+    """(baselined gates, their text) at the start of an sg_blockers value:
+    "G1: baselined 16 Dec | Standard: L-2" -> (["G1"], "G1: baselined 16 Dec")."""
+    gates, parts = [], []
+    for part in (blockers or "").split(" | "):
+        m = _BASELINED_PART.fullmatch(part.strip())
+        if not m:
+            break
+        gates.append(m.group(1))
+        parts.append(part.strip())
+    return gates, " | ".join(parts)
 
 
 # ---------------------------------------------------------------- reading live values
