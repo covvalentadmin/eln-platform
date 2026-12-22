@@ -25,6 +25,11 @@ the gate fields are still G1 Proposal / Proposal, sg_blockers is empty, every ex
 none has been acted on (resume_problem); otherwise the project is skipped as moved on.
 Write order: items, read back, then the gate fields and role fields in one edit (the role fields re-checked empty
 just before it), read back.
+
+API quota (V4.1, bulk.py): Project Tracker and the Checklist are each read ONCE per run, with an OR filter on the
+run's codes, and every project is planned from that. Live writes go in two passes over all projects (items, then the
+Project Tracker edits), each followed by ONE read-back of its app; the create-only re-check is one fresh Project
+Tracker read before the second pass. Nothing is written that has not changed.
 """
 from __future__ import annotations
 
@@ -35,12 +40,14 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, Optional
 
+from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
-from stagegate.crams import (_confirm, _create_items, _library, _out, carry_forward_items, engine_project, gate_of,
-                             inject_items, read_back, signed_records)
+from stagegate.crams import (_create_items, _library, _out, carry_forward_items, engine_project, gate_of,
+                             inject_items, signed_records)
 from stagegate.eln import ElnClient, ElnError, base_url, load_authors, pick_chemist
 from stagegate.engine import build_core_items
 from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, guard_enabled, load_config, to_payload
+from stagegate.readback import TARGET, ReadBack, unseen_text
 from stagegate.profiles import (BASELINE_ROLE_FILLS, BASELINED, CHECKLIST, GATE_LABELS, PROJECT_TRACKER, PT_BLOCKERS,
                                 PT_CATEGORY, PT_CLEARED, PT_GATE, PT_KEY, PT_SWITCH, READY_FIELD, SELECT_FIELDS,
                                 START_POINTS, GuardedWriter, StartPoint, WriteRefused, changed, fill_problems,
@@ -183,7 +190,8 @@ def resume_problem(pm: dict, raw: list, plan_keys: set) -> str:
 
 
 def plan_project(client, pc: str, ctx: Context) -> Plan:
-    """Reads Project Tracker (by code_proj), the Checklist app and the ELN. Writes nothing."""
+    """Reads Project Tracker (by code_proj), the Checklist app and the ELN. Writes nothing.
+    client: a ClappiaClient, or the run's bulk Snapshot (run_baseline), which answers both reads from memory."""
     lib, p = ctx.lib, Plan(pc)
     found = client.get_submissions(PROJECT_TRACKER, {PT_KEY: pc})
     if len(found) != 1:
@@ -263,32 +271,93 @@ def plan_project(client, pc: str, ctx: Context) -> Plan:
 # ---------------------------------------------------------------- write
 def apply_project(client, p: Plan, sleep, out) -> list:
     """Live writes of one plan. Returns (status, target, detail) rows."""
-    rows, writer, rb = [], GuardedWriter(client, "baseline"), read_back(client, p.pc, sleep, out)
-    target = f"Project Tracker {p.sid}"
-    if p.fields:
-        writer.check("edit", PROJECT_TRACKER, p.fields)   # refused before the first write
-    if not p.held:
-        _create_items(writer, p.items, set(p.existing), False, rows, rb)   # adds an error row if any is not visible
-    if not p.fields:
-        rows.append(("skipped", target, "no change"))
-    elif any(s == "error" for s, _, _ in rows):
-        rows.append(("skipped", target, "gate fields not set: the checklist is not complete; fix the errors above, "
-                                        "then re-run"))
-    else:
+    return apply_all(client, Snapshot(client, [p.pc]), [p], sleep, out)[p.pc]
+
+
+def apply_all(client, snap: Snapshot, plans: list, sleep, out) -> dict:
+    """Live writes of every plan with a start point, in two passes so each app is read back once per pass:
+    1. every project's missing items, then one Checklist read-back;
+    2. the Project Tracker edit of every project whose items are all there and visible (create-only role fields
+       re-checked against one fresh Project Tracker read first), then one Project Tracker read-back.
+    Returns {project code: [(status, target, detail)]}. One project's failure never stops the others, and a record
+    still unseen after the read-back fails only its own project."""
+    writer = GuardedWriter(client, "baseline")
+    rb = ReadBack({CHECKLIST: lambda: snap.reload(CHECKLIST), PROJECT_TRACKER: lambda: snap.reload(PROJECT_TRACKER)},
+                  changed, sleep, out)
+    todo = [p for p in plans if p.start]
+    rows, owner = {p.pc: [] for p in todo}, {}    # owner: submission ID -> project code
+
+    def wrote_since(pc: str, n0: int, written: Counter) -> None:
+        for w in rb.pending[n0:]:
+            owner[w[2]] = pc
+        written[pc] += len(rb.pending) - n0
+
+    def settle(written: Counter) -> None:
+        """One read-back of everything this pass wrote; unseen IDs become an error row of their own project."""
+        if not rb.pending:
+            return
+        left, _ = rb.confirm_left()
+        per = {}
+        for w, why in left:
+            per.setdefault(owner[w[2]], []).append((w, why))
+        for pc, unseen in per.items():
+            rows[pc].append(("error", TARGET, unseen_text(unseen, written[pc])))
+
+    # pass 1: items
+    ready, written = [], Counter()
+    for p in todo:
         try:
-            if set(p.fields) & BASELINE_ROLE_FILLS:      # create-only: re-read, never overwrite a value set since
-                now = client.get_submissions(PROJECT_TRACKER, {PT_KEY: p.pc})
-                probs = (fill_problems(now[0].get("submissionFieldValues") or {}, p.fields) if len(now) == 1
-                         else [f"{len(now)} Project Tracker records with {PT_KEY} {p.pc}"])
-                if probs:
-                    rows.append(("error", target, "not written: " + "; ".join(probs) + "; re-run"))
-                    return rows
-            writer.edit(PROJECT_TRACKER, p.sid, p.fields)
-            rows.append(("updated", target, _shown(p.fields)))
-            rb.wrote(PROJECT_TRACKER, "Project Tracker", p.sid, p.fields)
+            if p.fields:
+                writer.check("edit", PROJECT_TRACKER, p.fields)   # refused before the project's first write
+            if not p.held:
+                n0 = len(rb.pending)
+                _create_items(writer, p.items, set(p.existing), False, rows[p.pc], rb, confirm=False)
+                wrote_since(p.pc, n0, written)
+        except WriteRefused as ex:
+            rows[p.pc] = [("error", p.pc, f"{ex}. Nothing written for this project")]
+            continue
+        ready.append(p)
+    settle(written)
+
+    # pass 2: Project Tracker
+    edits = []
+    for p in ready:
+        target = f"Project Tracker {p.sid}"
+        if not p.fields:
+            rows[p.pc].append(("skipped", target, "no change"))
+        elif any(s == "error" for s, _, _ in rows[p.pc]):
+            rows[p.pc].append(("skipped", target, "gate fields not set: the checklist is not complete; fix the errors "
+                                                  "above, then re-run"))
+        else:
+            edits.append(p)
+    reread = None
+    if any(set(p.fields) & BASELINE_ROLE_FILLS for p in edits):   # create-only: one fresh read for all of them
+        try:
+            snap.reload(PROJECT_TRACKER)
         except ClappiaError as ex:
-            rows.append(("error", target, str(ex)))
-        _confirm(rb, rows)
+            reread = ex
+    written = Counter()
+    for p in edits:
+        target = f"Project Tracker {p.sid}"
+        if set(p.fields) & BASELINE_ROLE_FILLS:      # never overwrite a value set since the plan
+            if reread is not None:
+                rows[p.pc].append(("error", target, f"not written: Project Tracker re-read failed: {reread}; re-run"))
+                continue
+            now = snap.get_submissions(PROJECT_TRACKER, {PT_KEY: p.pc})
+            probs = (fill_problems(now[0].get("submissionFieldValues") or {}, p.fields) if len(now) == 1
+                     else [f"{len(now)} Project Tracker records with {PT_KEY} {p.pc}"])
+            if probs:
+                rows[p.pc].append(("error", target, "not written: " + "; ".join(probs) + "; re-run"))
+                continue
+        try:
+            writer.edit(PROJECT_TRACKER, p.sid, p.fields)
+            rows[p.pc].append(("updated", target, _shown(p.fields)))
+            n0 = len(rb.pending)
+            rb.wrote(PROJECT_TRACKER, "Project Tracker", p.sid, p.fields)
+            wrote_since(p.pc, n0, written)
+        except ClappiaError as ex:
+            rows[p.pc].append(("error", target, str(ex)))
+    settle(written)
     return rows
 
 
@@ -401,27 +470,32 @@ def run_baseline(live: bool = False, codes_file: Optional[str] = None, env: Opti
     eln = eln or ElnClient(base_url(env))
     ctx = Context(_library(), load_roles(), signers, eln, load_authors(), today or date.today())
     client = client_factory(cfg)
+    snap = Snapshot(client, [pc for pc in codes if pc in allowed])
     print(f"{cmd} (crams): {len(codes)} project(s), {'LIVE' if live else 'DRY RUN, read only'}; "
           f"ELN {eln.base}", file=out)
+    read_error = ""
+    try:
+        snap.load(PROJECT_TRACKER, CHECKLIST)      # each app once, for every project of the run
+    except ClappiaError as ex:
+        read_error = str(ex)
     plans, rows = [], []
     for pc in codes:   # one project's failure never stops the others
         if pc not in allowed:
             p = Plan(pc, skip="not in data/sg_allowlist.txt")
+        elif read_error:
+            p = Plan(pc, skip=f"read failed, nothing written: {read_error}", error=True)
         else:
-            try:
-                p = plan_project(client, pc, ctx)
-            except ClappiaError as ex:
-                p = Plan(pc, skip=f"read failed, nothing written: {ex}", error=True)
+            p = plan_project(snap, pc, ctx)
         plans.append(p)
         report_plan(p, out)
-        if live and p.start:
-            try:
-                done = apply_project(client, p, sleep, out)
-            except WriteRefused as ex:
-                done = [("error", pc, f"{ex}. Nothing written for this project")]
-            for s, t, d in done:
-                print(f"    {s:8} {t}  -- {d}", file=out)
-            rows += done
+    if live:
+        done = apply_all(client, snap, plans, sleep, out)
+        if done:
+            print("\nwrites:", file=out)
+        for p in plans:
+            for s, t, d in done.get(p.pc, []):
+                print(f"  {p.pc:9} {s:8} {t}  -- {d}", file=out)
+            rows += done.get(p.pc, [])
     report_table(plans, out)
     report_totals(plans, out)
     if live:

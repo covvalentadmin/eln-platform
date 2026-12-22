@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
 from stagegate.engine import Item, build_checklist, build_core_items, load_library
 from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, guard_enabled, load_config,
@@ -172,10 +173,11 @@ def _is_end_app_error(ex: Exception) -> bool:
     return END_APP_FIELD in str(ex)
 
 
-def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack) -> bool:
+def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack, confirm: bool = True) -> bool:
     """Create the checklist items whose idempotency_key is not in `existing` (every payload is checked
     against the allowlist first, so a refusal happens before the first write), then read them back.
-    False if a created item is still not visible."""
+    False if a created item is still not visible. confirm=False: registered on rb only; the caller reads back
+    (baseline: once for every project)."""
     sel = SELECT_FIELDS[CHECKLIST]
     payloads = [(it, to_payload(it.to_clappia(), sel)) for it in items if it.idempotency_key not in existing]
     for _, p in payloads:
@@ -196,7 +198,7 @@ def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack) -> bool:
             rb.wrote(CHECKLIST, "Checklist item", sid, p)
         except ClappiaError as ex:
             rows.append(("error", target, str(ex)))
-    return _confirm(rb, rows)
+    return _confirm(rb, rows) if confirm else True
 
 
 # ---------------------------------------------------------------- inject
@@ -377,10 +379,19 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     cfg = _preflight(cmd, pc, allow_live, env, dotenv_path, out)
     if cfg is None:
         return EXIT_REFUSED
-    lib = _library()
+    _library()   # settings errors before the first call
     client = client_factory(cfg)
+    return status_project(client, client, pc, gate, dry_run, now, sleep, out)
+
+
+def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, now, sleep, out,
+                   rb: Optional[ReadBack] = None) -> int:
+    """status of one project. reads: the client, or the run's bulk Snapshot (status --all); writes go to client.
+    rb: None = read back this project's writes here; else the shared ReadBack of status --all, which the caller
+    confirms once for every project (labels then carry the project code)."""
+    cmd = "status"
     try:
-        st, prob = read_state(client, pc)
+        st, prob = read_state(reads, pc)
     except ClappiaError as ex:
         print(f"{cmd} {pc}: read failed, nothing written: {ex}", file=out)
         return EXIT_ERRORS
@@ -437,7 +448,8 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
 
     rows, writer, ts = [], GuardedWriter(client, "engine"), utc_stamp(now())
     upd = "would update" if dry_run else "updated"
-    rb = read_back(client, pc, sleep, out)
+    own = rb is None
+    rb = read_back(client, pc, sleep, out) if own else rb
 
     def write(app, rec, wanted, label_, stamp=None) -> bool:
         """Edit only the fields that differ. True if the record is now as wanted (or nothing to do)."""
@@ -467,7 +479,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
                 rows.append(("error", target, str(ex)))
             return False
         rows.append((upd, target, shown))
-        rb.wrote(app, label_, sid, diff, MULTI_SELECT.get(app, ()))
+        rb.wrote(app, label_ if own else f"{pc} {label_}", sid, diff, MULTI_SELECT.get(app, ()))
         return True
 
     if gate != current:
@@ -483,10 +495,59 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
         pt_ok = write(PROJECT_TRACKER, st.pt, pt_wanted, "Project Tracker", stamp="last_engine_run")
         _write_lab(st, pt_ok, checkpoint, write, rows)
         _write_query(st, pt_ok, cleared, write, rows)
-        _confirm(rb, rows)
+        if own:
+            _confirm(rb, rows)
 
     _render(rows, out, dry_run)
     return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK
+
+
+STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, PROJECT_QUERY)
+
+
+def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
+                   client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
+                   now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                   sleep: Callable[[float], None] = time.sleep) -> int:
+    """status for every project on data/sg_allowlist.txt (V4.1, API quota): the four apps are read once each with
+    an OR filter on the allow-listed codes, every project is evaluated as `status --project` would (same checks,
+    sg_enabled = Yes included; writes only the fields that differ), then each written app is read back once."""
+    out, cmd = _out(out), "status --all"
+    cfg = load_config(env, dotenv_path)
+    if not guard_enabled(cfg, cmd, out):
+        return EXIT_REFUSED
+    codes = load_allowlist()
+    if not codes:
+        print(f"{cmd} refused: data/sg_allowlist.txt is missing or empty. Nothing done.", file=out)
+        return EXIT_REFUSED
+    missing = cfg.missing_for_live()
+    if missing:
+        print(f"Missing config for a live run: {', '.join(missing)}. Nothing done.", file=out)
+        return EXIT_REFUSED
+    _library()   # settings errors before the first call
+    client = client_factory(cfg)
+    snap = Snapshot(client, codes)
+    print(f"{cmd} (crams): {len(codes)} allow-listed project(s){', DRY RUN, read only' if dry_run else ''}",
+          file=out)
+    try:
+        snap.load(*STATUS_APPS)
+    except ClappiaError as ex:
+        print(f"{cmd}: read failed, nothing written: {ex}", file=out)
+        return EXIT_ERRORS
+    rb = ReadBack({app: (lambda app=app: snap.reload(app)) for app in STATUS_APPS}, changed, sleep, out)
+    result = {}
+    for pc in codes:
+        print(f"\n--- {pc}", file=out)
+        result[pc] = status_project(snap, client, pc, None, dry_run, now, sleep, out, rb=rb)
+    unseen = rb.confirm() if rb.pending else None
+    if unseen:
+        print(f"\nread-back: error -- {unseen}", file=out)
+    by = {k: [pc for pc, c in result.items() if c == k] for k in (EXIT_OK, EXIT_REFUSED, EXIT_ERRORS)}
+    print(f"\n{cmd} summary: ok={len(by[EXIT_OK])}, refused={len(by[EXIT_REFUSED])}"
+          + (f" ({', '.join(by[EXIT_REFUSED])})" if by[EXIT_REFUSED] else "")
+          + f", error={len(by[EXIT_ERRORS])}" + (f" ({', '.join(by[EXIT_ERRORS])})" if by[EXIT_ERRORS] else "")
+          + ("; read-back failed" if unseen else ""), file=out)
+    return EXIT_ERRORS if unseen or by[EXIT_ERRORS] else EXIT_OK
 
 
 def _write_lab(st: State, pt_ok: bool, checkpoint: str, write, rows) -> None:

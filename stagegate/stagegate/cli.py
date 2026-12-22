@@ -10,7 +10,7 @@ import dataclasses
 import json
 import sys
 
-from stagegate.clappia import call_count, reset_call_count
+from stagegate.clappia import count_line, reset_call_count
 from stagegate.engine import SettingsError, TemplateError, build_checklist, load_library
 from stagegate.profiles import DEFAULT_PROFILE, PROFILES
 
@@ -79,6 +79,8 @@ def main(argv=None) -> int:
     st.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
     st.add_argument("--gate", help="With --project: evaluate G1 or G2 (default: the project's current_stage; "
                     "empty means G1). A fixture is always G1")
+    st.add_argument("--all", action="store_true", help="crams: every project on data/sg_allowlist.txt, each app "
+                    "read once for all of them (instead of --project)")
     og = sub.add_parser("open-gate", help="Open G2 for a project that has passed G1: create the G2 core items "
                         "and Gate Decision from the live Projects record (idempotent)")
     og.add_argument("--project", required=True, help="Project code, e.g. FX-1")
@@ -116,7 +118,9 @@ def main(argv=None) -> int:
         cf.error("carry-forward is for the crams profile only: pass --profile crams")
     if a.cmd == "baseline" and not crams:
         bl.error("baseline is for the crams profile only: pass --profile crams")
-    if a.cmd in ("inject", "status") and crams and (a.fixture or not a.project):
+    if a.cmd == "status" and a.all and (not crams or a.fixture or a.project or a.gate):
+        st.error("--all is for the crams profile only, without a fixture, --project or --gate")
+    if a.cmd in ("inject", "status") and crams and not getattr(a, "all", False) and (a.fixture or not a.project):
         (ij if a.cmd == "inject" else st).error("the crams profile takes --project, never a fixture")
     if a.cmd == "inject" and not crams and (a.project or not a.fixture):
         ij.error("the test profile takes a fixture path, not --project")
@@ -128,7 +132,7 @@ def main(argv=None) -> int:
     try:
         return dispatch(a, crams)
     finally:  # every Clappia command, dry runs and failed runs included
-        print(f"Clappia API calls this run: {call_count()}", flush=True)
+        print(count_line(), flush=True)
 
 
 def dispatch(a, crams: bool) -> int:
@@ -140,6 +144,8 @@ def dispatch(a, crams: bool) -> int:
                 return run_baseline(live=a.live, codes_file=a.codes)
             if a.cmd == "inject":
                 return cr.run_inject(a.project, dry_run=a.dry_run, allow_live=a.allow_live)
+            if a.cmd == "status" and a.all:
+                return cr.run_status_all(dry_run=a.dry_run)
             if a.cmd == "status":
                 return cr.run_status(a.project, gate=a.gate, dry_run=a.dry_run, allow_live=a.allow_live)
             if a.cmd == "open-gate":

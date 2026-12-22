@@ -69,20 +69,20 @@ def test_every_clappia_command_prints_its_total_last(monkeypatch, capsys, argv, 
     clappia._calls = 99                                             # a previous run in the same process
     monkeypatch.setattr(target, fake_run(3))
     assert cli_main(argv) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == LINE + "3"
+    assert capsys.readouterr().out.splitlines()[-1] == LINE + "3 (reads 3, writes 0)"
 
 
 def test_zero_calls_is_printed_too(monkeypatch, capsys):
     monkeypatch.setattr("stagegate.baseline.run_baseline", fake_run(0))
     cli_main(["baseline", "--profile", "crams", "--dry-run"])
-    assert capsys.readouterr().out.splitlines()[-1] == LINE + "0"
+    assert capsys.readouterr().out.splitlines()[-1] == LINE + "0 (reads 0, writes 0)"
 
 
 def test_printed_even_when_the_command_crashes(monkeypatch, capsys):
     monkeypatch.setattr("stagegate.baseline.run_baseline", fake_run(2, boom=True))
     with pytest.raises(RuntimeError):
         cli_main(["baseline", "--profile", "crams", "--live"])
-    assert capsys.readouterr().out.splitlines()[-1] == LINE + "2"
+    assert capsys.readouterr().out.splitlines()[-1] == LINE + "2 (reads 2, writes 0)"
 
 
 def test_preview_is_offline_and_prints_no_count(capsys):

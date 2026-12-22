@@ -89,9 +89,17 @@ class LiveFake:
             r = next(r for r in recs if r["submissionId"] == body["submissionId"])
             r["submissionFieldValues"].update(vals)
             return {}
-        conds = body.get("filters", {}).get("queries", [{}])[0].get("conditions", []) if body.get("filters") else []
-        out = [r for r in recs if all(value(r["submissionFieldValues"].get(c["key"])) == c["value"] for c in conds)]
+        out = [r for r in recs if matches(body.get("filters"), r["submissionFieldValues"])]
         return {"submissions": json.loads(json.dumps(out))}
+
+
+def matches(q, vals) -> bool:
+    """A Clappia filter (nested queries / conditions, each with operator AND or OR; EQ conditions) on one record."""
+    if not q:
+        return True
+    parts = [value(vals.get(c["key"])) == c["value"] for c in q.get("conditions", [])]
+    parts += [matches(sub, vals) for sub in q.get("queries", [])]
+    return (any if q.get("operator") == "OR" else all)(parts) if parts else True
 
 
 def pt_record(**changes):
