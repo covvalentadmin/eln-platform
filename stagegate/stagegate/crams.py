@@ -6,8 +6,9 @@ its kickoff risks are read from the Project Tracker record; there is no fixture 
 
 Guards, all before any API call: SG_ENABLED=true; the project code is in data/sg_allowlist.txt (V4; --allow-live
 does not override it. seed-fx: SG_TEST_CODES instead). After the reads, before any write: the Project Tracker record is
-exactly one and has sg_enabled = Yes; the pilot allowlist covers the 11 role fields and every item
-owner/approver.
+exactly one and has sg_enabled = Yes; every item owner/approver is a Clappia signer (V4.1, signoff.py:
+data/clappia_signers.txt replaces settings.yaml pilot_allowlist for crams; seed-fx keeps pilot_allowlist). Role
+fields hold the people who do the work and are not checked against any list.
 
 Gates:
   G1 Green: every G1 item closed + G1 decided + Lab Scale ownership_accepted = Accepted
@@ -51,6 +52,7 @@ from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, L8_ITEM
 from stagegate.readback import TARGET, ReadBack
 from stagegate.readiness import evaluate, experiments_may_start
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
+from stagegate.signoff import assign_signers, item_problems, load_signers, record_problems, refuse_unsigned
 from stagegate.status import utc_stamp
 
 END_APP_FIELD = "end_applic_1"
@@ -152,19 +154,10 @@ def engine_project(rec: dict, pc: str) -> dict:
     return {**rfv(rec), "project_code": pc}
 
 
-def role_entries(pc: str, pm: dict) -> list:
-    return [(f"Project Tracker {pc}", f, pm.get(f, "")) for f in PT_ROLE_FIELDS]
-
-
-def item_entries(items) -> list:
-    """(where, field, value) for item owner/approver emails; items are engine Items or record dicts."""
-    out = []
-    for it in items:
-        d = it if isinstance(it, dict) else {"idempotency_key": it.idempotency_key, "owner_email": it.owner_email,
-                                             "approver_email": it.approver_email}
-        where = f"Checklist item {d.get('idempotency_key') or d.get('item_id', '?')}"
-        out += [(where, "owner_email", d.get("owner_email", "")), (where, "approver_email", d.get("approver_email", ""))]
-    return out
+def unsigned(items) -> list:
+    """V4.1: why items (CramsItems from assign_signers, or carry-forward Items) cannot be signed; empty: they can."""
+    signers = load_signers()
+    return item_problems(items) + record_problems([it for it in items if not hasattr(it, "problems")], signers)
 
 
 def _render(rows, out, dry_run: bool, keys_live=("created", "updated", "skipped", "error")):
@@ -247,9 +240,10 @@ def run_inject(project: str, dry_run: bool = False, allow_live: bool = False, en
     except RiskShapeError as ex:
         print(f"{cmd} refused: {ex}. Nothing written.", file=out)
         return EXIT_REFUSED
-    violations = entry_violations(role_entries(pc, pm) + item_entries(items), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    items = assign_signers(items, pm, lib)
+    problems = unsigned(items)
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
 
     print(f"{cmd} {pc} (crams): {len(items)} checklist items from Project Tracker {rec.get('submissionId', '')}, "
@@ -408,9 +402,9 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
         print(f"{cmd} refused: Project Tracker {PT_CLEARED} {st.cleared()!r} is not one of {list(STAGE_RANK)}. "
               "Nothing written.", file=out)
         return EXIT_REFUSED
-    violations = entry_violations(role_entries(pc, st.pm) + item_entries(st.records), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    problems = record_problems(st.records, load_signers())
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
 
     gate = gate or current
@@ -604,9 +598,9 @@ def run_carry_forward(project: str, gate: str, dry_run: bool = False, allow_live
               f"run open-gate first. Nothing written.", file=out)
         return EXIT_REFUSED
     items, notes = carry_forward_items(st.records, pc, gate)
-    violations = entry_violations(role_entries(pc, st.pm) + item_entries(items), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    problems = unsigned(items)
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
     print(f"{cmd} {pc} {gate} (crams): {len(items)} carry-forward item(s) from "
           f"{SUPPORTED_OPEN[gate]['previous']} conditions", file=out)
@@ -663,12 +657,12 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
         for m in st.missing(prev):
             print(f"  missing: {m}", file=out)
         return EXIT_REFUSED
-    core = build_core_items(st.pm, lib, gate)
+    core = assign_signers(build_core_items(st.pm, lib, gate), st.pm, lib)
     carried, notes = carry_forward_items(st.records, pc, gate)
     items = core + carried
-    violations = entry_violations(role_entries(pc, st.pm) + item_entries(items), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    problems = unsigned(items)
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
 
     print(f"{cmd} {pc} {gate} (crams): {len(core)} core items, {len(carried)} carry-forward item(s); {prev} "

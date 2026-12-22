@@ -8,7 +8,9 @@
 crams rules:
   - never create or delete a Project Tracker, Lab Scale or Project Query record (the one exception:
     `seed-fx` creates one Lab Scale record for a code in SG_TEST_CODES)
-  - never write end_applic_1, never write Project Tracker sg_enabled, never write a Send to / Send for field
+  - never write end_applic_1, never write Project Tracker sg_enabled, never write a Send to / Send for field,
+    never write Checklist finance_sent (V4.1)
+  - baseline writes a Project Tracker role field only while it is empty (V4.1, create-only)
   - project codes must be in data/sg_allowlist.txt (V4; --allow-live does not override it)
   - seed-fx writes test data, so it stays on SG_TEST_CODES (.env, comma-separated exact codes)
 """
@@ -94,13 +96,17 @@ PQ_KEY, PQ_CATEGORY = "project_co", "current_st_2"
 CHECKLIST_FIELDS = frozenset({
     "project_code", "gate", "item_id", "source", "item_title", "acceptance_criterion", "item_class",
     "hard_stop", "kickoff_finding", "owner_email", "approver_role", "approver_email", "idempotency_key",
-    "superseded", "checkpoint", "kickoff_score"})   # = engine.Item.to_clappia() keys (checked by a test)
+    "superseded", "checkpoint", "kickoff_score",
+    "done_by"})   # = engine.Item.to_clappia() keys + done_by (V4.1, crams only; read-only in the app, sent on create)
 PT_WRITES = frozenset({"sg_current_gate", "traffic_light", "open_critical", "open_standard", "unacked_notes",
                        "sg_blockers", "checkpoint_status", "sg_g1_ready", "sg_g2_ready", "sg_cleared_stage",
                        "last_engine_run"})
 LS_WRITES = frozenset({"sg_enabled", "checkpoint_status", "sg_l8_ok"})
 PQ_WRITES = frozenset({"sg_enabled", "sg_cleared_stage"})
-BASELINE_PT_WRITES = frozenset({PT_GATE, PT_CLEARED, PT_BLOCKERS, *READY_FIELD.values()})
+# V4.1: role fields baseline may fill, CREATE-ONLY: written only while empty (fill_problems, checked before the edit).
+BASELINE_ROLE_FILLS = frozenset({"sponsor_email", "project_lead_email", "rd_lead_email", "chemist_email",
+                                 "analytical_lead_email", "procurement_email", "process_lead_email"})
+BASELINE_PT_WRITES = frozenset({PT_GATE, PT_CLEARED, PT_BLOCKERS, *READY_FIELD.values(), *BASELINE_ROLE_FILLS})
 SEED_PT_WRITES = frozenset(PT_ROLE_FIELDS + PT_CHARTER_FIELDS + PT_RISK_FIELDS)
 SEED_LS_CREATE = frozenset({"get_data_f_1", "sg_enabled"})
 
@@ -115,8 +121,10 @@ ALLOWED = {
     ("seed", "edit", PROJECT_TRACKER): SEED_PT_WRITES,
     ("seed", "create", LAB_SCALE): SEED_LS_CREATE,
 }
-# Any app, any mode: End Application, the hand-off workflow markers, the status category and status.
-NEVER_WRITE = frozenset({"end_applic_1", "task_for_r_1", "task_for_p", "current_st_2", "current_st_3"})
+# Any app, any mode: End Application, the hand-off workflow markers, the status category and status, and the
+# Checklist finance_sent flag (V4.1: a Clappia workflow owns it).
+NEVER_WRITE = frozenset({"end_applic_1", "task_for_r_1", "task_for_p", "current_st_2", "current_st_3",
+                         "finance_sent"})
 PT_NEVER_WRITE = frozenset({PT_SWITCH})         # Project Tracker sg_enabled
 NEVER_PREFIXES = ("send_to", "send_for")        # the people's Send to / Send for toggles
 
@@ -210,6 +218,13 @@ def read_codes(path) -> list:
 def load_allowlist() -> list:
     """The codes crams commands may write to (V4). A missing file allows nothing."""
     return read_codes(ALLOWLIST_PATH) if ALLOWLIST_PATH.is_file() else []
+
+
+def fill_problems(stored: dict, fields) -> list:
+    """V4.1 create-only role fields: why writing `fields` over the record `stored` (raw or normalised) is refused.
+    A role field may be written only while it is empty."""
+    return [f"Project Tracker {f} already holds {value(stored.get(f))!r}; create-only, not overwritten"
+            for f in sorted(set(fields) & BASELINE_ROLE_FILLS) if value(stored.get(f)).strip()]
 
 
 _BASELINED_PART = re.compile(r"(G[1-4]): baselined \S.*")

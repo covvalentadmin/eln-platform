@@ -148,7 +148,7 @@ def item(fake, item_id):
 def test_field_map_and_allowlists():
     it = Item(PC, "G1", "X", "Core template", "t", "c", "Critical", kickoff_score=4)
     from stagegate.profiles import CHECKLIST_FIELDS
-    assert set(it.to_clappia()) == CHECKLIST_FIELDS
+    assert set(it.to_clappia()) == CHECKLIST_FIELDS - {"done_by"}    # done_by: crams only (signoff.CramsItem)
     assert PT_WRITES == {"sg_current_gate", "traffic_light", "open_critical", "open_standard", "unacked_notes",
                          "sg_blockers", "checkpoint_status", "sg_g1_ready", "sg_g2_ready", "sg_cleared_stage",
                          "last_engine_run"}
@@ -275,10 +275,12 @@ def test_sg_enabled_not_yes_refused_no_writes():
     assert fake.writes() == []
 
 
-def test_pilot_guard_role_fields_only_client_contacts_ignored():
+def test_signer_guard_role_without_signer_refused_client_contacts_ignored():
+    """V4.1: the BD POC has no signer fallback, so a BD POC outside clappia_signers.txt cannot sign."""
     fake = world(pt=pt_record(bd_poc_email="outsider@covvalent.com"))
     code, out = call(crams.run_inject, fake, PC)
-    assert code == EXIT_REFUSED and "outsider@covvalent.com" in out and "someone@client" not in out
+    assert code == EXIT_REFUSED and "sign-off problem(s)" in out and "someone@client" not in out
+    assert "BD POC: done by outsider@covvalent.com (not a Clappia signer); no signer fallback" in out
     assert fake.writes() == []
     code, _ = call(crams.run_inject, world(), PC)   # client_poc_4 holds a client address: not checked
     assert code == EXIT_OK

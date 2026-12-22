@@ -7,10 +7,9 @@ import pytest
 
 import test_crams as tc
 from stagegate import crams, profiles
-from stagegate.baseline import missing_roles, role_sources, run_baseline, start_point
+from stagegate.baseline import run_baseline, start_point
 from stagegate.clappia import ClappiaClient, ClappiaError
 from stagegate.cli import main as cli_main
-from stagegate.engine import build_core_items
 from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED
 from stagegate.profiles import (CHECKLIST, LAB_SCALE, PROJECT_QUERY, PROJECT_TRACKER, PT_ROLE_FIELDS, load_allowlist,
                                 read_codes, split_baselined, write_problems)
@@ -101,7 +100,8 @@ def test_dry_run_is_the_default_and_writes_nothing(world):
     assert code == EXIT_OK and fake.writes() == [] and "DRY RUN: nothing written" in text
     assert "items to create: 13 (G1-01, G1-02," in text and "items to create: 17 (C0-1, C0-2," in text
     assert "  G1: 1 project(s), 13 item(s) to create, 0 item(s) held in 0 project(s)" in text
-    assert "  G2: 2 project(s), 17 item(s) to create, 17 item(s) held in 1 project(s)" in text
+    # V4.1: P4's empty roles are filled from crams_roles.yaml and every G2 role has a signer: nothing held
+    assert "  G2: 2 project(s), 34 item(s) to create, 0 item(s) held in 0 project(s)" in text
     assert "  G3: 1 project(s), 0 item(s) to create" in text
 
 
@@ -152,10 +152,16 @@ def test_read_codes_comments_duplicates_and_exact_case(tmp_path):
     assert read_codes(f) == ["P1", "p2"]
 
 
-def test_shipped_allowlist_has_the_43_codes(monkeypatch):
+V41_G2 = ["O031C00", "H000E02", "P124E2", "P023E2", "H231E0", "O110E0", "P426D5", "P124E3", "C123E00", "P010E09",
+          "H002E01", "O020E01"]
+V41_G3 = ["H002E00", "H003E2", "O424E00", "H001E09", "H000E03"]
+
+
+def test_shipped_allowlist_has_the_17_codes(monkeypatch):
+    """V4.1 scope (22 Dec 2026): 12 G2 + 5 G3 Ongoing projects, nothing else."""
     monkeypatch.setattr(profiles, "ALLOWLIST_PATH", REAL_ALLOWLIST)
     codes = load_allowlist()
-    assert len(codes) == 43 and {"H000E02", "P034E1", "P0301D2"} <= set(codes) and "O459E6" not in codes
+    assert codes == V41_G2 + V41_G3 and len(set(codes)) == 17
 
 
 def test_seed_fx_is_not_opened_up_by_the_allowlist(world):
@@ -176,14 +182,20 @@ def test_other_commands_still_need_sg_enabled_yes(world):
 
 
 # ---------------------------------------------------------------- held items
-@pytest.mark.parametrize("category,label,count,role", [
-    ("Proposal", "G1 Proposal", 13, "BD POC (bd_poc_email or founder_approver_email)"),
-    ("Lab Sample", "G2 Sample", 17, "Sponsor (sponsor_email or founder_approver_email)")])
-def test_empty_roles_hold_items_then_rerun_creates_them(world, category, label, count, role):
-    fake = world(project("P1", category, roles=False))
+OUTSIDER = "outsider@covvalent.com"
+
+
+@pytest.mark.parametrize("category,label,count,changes,role", [
+    ("Proposal", "G1 Proposal", 13, {}, "BD POC: bd_poc_email is empty; no signer fallback"),
+    ("Lab Sample", "G2 Sample", 17, {"sponsor_email": OUTSIDER},
+     f"Sponsor: done by {OUTSIDER} (not a Clappia signer); fallback founder_approver_email is not a Clappia signer "
+     "either")])
+def test_unsignable_roles_hold_items_then_rerun_creates_them(world, category, label, count, changes, role):
+    """V4.1: held only when nobody on clappia_signers.txt can sign a role."""
+    fake = world(project("P1", category, roles=False, **changes))
     code, out, _ = run(fake)
     assert code == EXIT_OK and fake.creates() == [] and pt(fake, "P1")["sg_current_gate"] == label
-    assert f"items to create: 0; HELD: {count} (" in out and "held: no email for " in out and role in out
+    assert f"items to create: 0; HELD: {count} (" in out and "held: no Clappia signer for " in out and role in out
     assert f"{count} item(s) held in 1 project(s)" in out
     n = len(fake.writes())
     run(fake)                                                # still held: nothing new
@@ -194,36 +206,18 @@ def test_empty_roles_hold_items_then_rerun_creates_them(world, category, label, 
     assert all(c["data"]["owner_email"] == tc.A for c in fake.creates())
 
 
-def test_only_the_missing_roles_are_named():
-    lib = crams._library()
-    full = {"project_code": "P1", **dict.fromkeys(PT_ROLE_FIELDS, tc.A)}
-    assert missing_roles(build_core_items(full, lib, "G2"), lib) == []
-    assert missing_roles(build_core_items({**full, "procurement_email": ""}, lib, "G2"), lib) == []   # fallback
-    part = {**full, "procurement_email": "", "bd_poc_email": ""}
-    assert missing_roles(build_core_items(part, lib, "G2"), lib) == [
-        "Procurement (procurement_email or bd_poc_email)", "Costing (bd_poc_email)"]
-
-
-def test_role_sources_are_the_fields_the_engine_reads():
-    """Filling any one of the named fields must be enough to resolve the role."""
-    lib = crams._library()
-    from stagegate.engine import _Resolver, known_roles
-    for role in known_roles(lib.settings):
-        for f in role_sources(role, lib.settings):
-            assert _Resolver({f: tc.A}, lib.settings).email(role)[0] == tc.A, (role, f)
-        assert _Resolver({}, lib.settings).email(role)[0] == ""
-
-
-def test_email_outside_the_pilot_holds_items(world):
-    fake = world(project("P1", "Lab Sample", sponsor_email="outsider@covvalent.com"))
+def test_done_by_outside_the_signers_is_not_held(world):
+    """V4.1: a done-by person need not be a Clappia user; the role's signer signs instead."""
+    fake = world(project("P1", "Lab Sample", sponsor_email=OUTSIDER, project_lead_email="rupali.pawar@covvalent.com"))
     code, out, _ = run(fake)
-    assert code == EXIT_OK and fake.creates() == []
-    assert "held: not on settings.yaml pilot_allowlist: outsider@covvalent.com\n" in out
-    assert pt(fake, "P1")["sg_current_gate"] == "G2 Sample"
+    assert code == EXIT_OK and len(fake.creates(CHECKLIST)) == 17 and "HELD" not in out
+    gate1 = tc.item(fake, "GATE-1")
+    assert gate1["approver_email"] == [tc.A] and gate1["owner_email"] == ["sales.crams@covvalent.com"]
+    assert gate1["done_by"] == ["Rupali Pawar rupali.pawar@covvalent.com"]
 
 
 def test_status_on_a_held_project_points_to_baseline(world):
-    fake = world(project("P1", "Lab Sample", roles=False))
+    fake = world(project("P1", "Lab Sample", roles=False, sponsor_email=OUTSIDER))
     run(fake)
     enabled(fake, "P1")
     code, out = tc.call(crams.run_status, fake, "P1")
@@ -328,7 +322,8 @@ def test_baseline_writes_only_its_own_fields_and_items(world):
     assert {b["appId"] for _, b in fake.writes()} == {PROJECT_TRACKER, CHECKLIST}
     assert fake.creates(PROJECT_TRACKER) == []
     for e in fake.edits():
-        assert set(e["data"]) <= {"sg_current_gate", "sg_cleared_stage", "sg_blockers", "sg_g1_ready", "sg_g2_ready"}
+        assert set(e["data"]) <= {"sg_current_gate", "sg_cleared_stage", "sg_blockers", "sg_g1_ready", "sg_g2_ready"
+                                  } | profiles.BASELINE_ROLE_FILLS
     assert not any(FORBIDDEN & set(b["data"]) for _, b in fake.writes())
 
 

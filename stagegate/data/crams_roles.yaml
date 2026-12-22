@@ -1,0 +1,59 @@
+# crams profile (V4.1): who does each role ("done by") and who signs it in Clappia. Decided 22 Dec 2026.
+#
+# defaults / project_lead: values `baseline` writes into EMPTY Project Tracker role fields (create-only: a
+#   field that already holds a value is never overwritten). chemist_email comes from the ELN (eln_authors.yaml).
+# done_by_fields: roles with no Project Tracker field of their own; everything else reads the field the crams
+#   role routing names (settings.yaml role_routing / role_fields, with Chemist -> chemist_email).
+# signer_fallbacks: who signs when the done-by person is not on clappia_signers.txt. A value with "@" is an
+#   address; anything else is a Project Tracker field. No entry: the done-by person must be a signer, else held.
+# names: display names for done_by ("<name> <email>"). Other addresses: name made from the address.
+version: 1
+defaults:
+  rd_lead_email: devendar.vanga@covvalent.com
+  analytical_lead_email: devendar.vanga@covvalent.com
+  sponsor_email: sanchit.lashkari@covvalent.com
+  procurement_email: team.supply@covvalent.com
+  process_lead_email: process.engineering@covvalent.com
+project_lead:
+  O031C00: rupali.pawar@covvalent.com
+  P023E2: rupali.pawar@covvalent.com
+  H231E0: rupali.pawar@covvalent.com
+  P010E09: rupali.pawar@covvalent.com
+  P426D5: rupali.pawar@covvalent.com
+  C123E00: rupali.pawar@covvalent.com
+  H002E01: rupali.pawar@covvalent.com
+  H000E02: harendra.thakur@covvalent.com
+  P124E2: harendra.thakur@covvalent.com
+  P124E3: anshul.joshi@covvalent.com
+  O020E01: anshul.joshi@covvalent.com
+  O110E0: siddharth.madhwal@covvalent.com
+done_by_fields:
+  Costing: rd_lead_email          # L-7: Devendar does and signs it; the finance email is a Clappia workflow
+  Costing owner: rd_lead_email
+  Receiving POC: rd_lead_email
+signer_fallbacks:
+  Project Lead: sales.crams@covvalent.com
+  Chemist: rd_lead_email
+  Analytical lead: rd_lead_email
+  Costing: rd_lead_email
+  Procurement: procurement_email
+  Sponsor: founder_approver_email
+names:
+  devendar.vanga@covvalent.com: Devendar Vanga
+  sanchit.lashkari@covvalent.com: Sanchit Lashkari
+  harendra.thakur@covvalent.com: Harendra Thakur
+  rupali.pawar@covvalent.com: Rupali Pawar
+  anshul.joshi@covvalent.com: Anshul Joshi
+  siddharth.madhwal@covvalent.com: Siddharth Madhwal
+  akash.shelke@covvalent.com: Akash Shelke
+  sharad.surase@covvalent.com: Sharad Surase
+  aqeedat.kaur.sandhu@covvalent.com: Aqeedat Kaur Sandhu
+  atul.nipate@covvalent.com: Atul Nipate
+  debashis.majee@covvalent.com: Debashis Majee
+  kamlesh.singh@covvalent.com: Kamlesh Singh
+  kriti.ojha@covvalent.com: Kriti Ojha
+  madhava.rao@covvalent.com: Madhava Rao
+  sales.crams@covvalent.com: BD team (shared login)
+  team.supply@covvalent.com: Supply team
+  process.engineering@covvalent.com: Process engineering
+  finance@covvalent.com: Finance
