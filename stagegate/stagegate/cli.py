@@ -10,6 +10,7 @@ import dataclasses
 import json
 import sys
 
+from stagegate.clappia import call_count, reset_call_count
 from stagegate.engine import SettingsError, TemplateError, build_checklist, load_library
 from stagegate.profiles import DEFAULT_PROFILE, PROFILES
 
@@ -121,6 +122,16 @@ def main(argv=None) -> int:
         ij.error("the test profile takes a fixture path, not --project")
     if a.cmd == "status" and not crams and bool(a.fixture) == bool(a.project):
         st.error("give exactly one of: a fixture path, or --project")
+    if a.cmd == "preview":  # offline: never calls Clappia, output unchanged (FX snapshots)
+        return dispatch(a, crams)
+    reset_call_count()
+    try:
+        return dispatch(a, crams)
+    finally:  # every Clappia command, dry runs and failed runs included
+        print(f"Clappia API calls this run: {call_count()}", flush=True)
+
+
+def dispatch(a, crams: bool) -> int:
     try:
         if crams:
             from stagegate import crams as cr

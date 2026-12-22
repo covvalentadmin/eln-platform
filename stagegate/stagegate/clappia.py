@@ -35,6 +35,21 @@ class ClappiaError(RuntimeError):
     pass
 
 
+# ---------------------------------------------------------------- API call counter
+# Every HTTP request counts (each getSubmissions page, each create/edit), sent whether or not it then failed:
+# the workplace has a per-cycle API quota. cli.main resets it and prints it at the end of every Clappia command.
+_calls = 0
+
+
+def call_count() -> int:
+    return _calls
+
+
+def reset_call_count() -> None:
+    global _calls
+    _calls = 0
+
+
 # ---------------------------------------------------------------- config
 def load_dotenv(path: Optional[Path] = DEFAULT_DOTENV, environ: Optional[dict] = None) -> None:
     """Tiny .env parser: KEY=VALUE lines, # comments, optional quotes. Never overrides existing vars."""
@@ -115,6 +130,7 @@ class ClappiaClient:
             raise ClappiaError("CLAPPIA_API_KEY is not set")
         self.cfg = cfg
         self._transport = transport
+        self.calls = 0  # requests sent by this client (the run total is call_count())
 
     def __repr__(self) -> str:  # never expose the key
         return f"ClappiaClient(base_url={self.cfg.base_url!r}, workplace_id={self.cfg.workplace_id!r})"
@@ -123,6 +139,9 @@ class ClappiaClient:
         headers = {"x-api-key": self.cfg.api_key, "Content-Type": "application/json"}
         payload = {"workplaceId": self.cfg.workplace_id,
                    "requestingUserEmailAddress": self.cfg.user_email, **body}
+        global _calls
+        _calls += 1
+        self.calls += 1
         out = self._transport(f"{self.cfg.base_url}{path}", headers, payload, self.cfg.timeout)
         if isinstance(out, dict) and out.get("error"):
             raise ClappiaError(f"{path}: {out['error']}")
