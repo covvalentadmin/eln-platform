@@ -17,7 +17,12 @@ Branch: `feature/stage-gate`. No Azure, no ELN, no SharePoint integration in v0.
 | `stagegate/clappia.py` | Thin stdlib client: create / edit / getSubmissions (`x-api-key` auth), tiny `.env` loader |
 | `stagegate/readback.py` | Read-after-write check: waits until written records are visible (V3.3) |
 | `stagegate/baseline.py` | crams `baseline`: start point of projects already running (V4) |
-| `data/sg_allowlist.txt` | The only project codes the crams profile may write to (V4) |
+| `data/sg_allowlist.txt` | The only project codes the crams profile may write to (V4; 17 codes since V4.1) |
+| `stagegate/signoff.py` | crams role sign-off: done-by person and Clappia signer per role (V4.1) |
+| `stagegate/eln.py` | crams chemist suggestion from the ELN API, read only (V4.1) |
+| `data/clappia_signers.txt` | The Clappia users who may sign crams checklist items (V4.1) |
+| `data/crams_roles.yaml` | crams role defaults, project leads, signer fallbacks, display names (V4.1) |
+| `data/eln_authors.yaml` | ELN username → email for the Chemist role (V4.1) |
 | `stagegate/inject.py` | Idempotent write: Project Master upsert → missing Gate Items → G1 Gate Decision |
 | `fixtures/FX-{1,2,3}.json` | Clean / hazardous / blocked; role holders = pilot users |
 
@@ -43,8 +48,14 @@ write allowlists are in `stagegate/profiles.py`, the commands in `stagegate/cram
 |---|---|---|
 | Projects record | Project Tracker PRO634792 | sg_current_gate, traffic_light, open_critical, open_standard, unacked_notes, sg_blockers, checkpoint_status, sg_g1_ready, sg_g2_ready, sg_cleared_stage, last_engine_run |
 | Checklist items | Stage-Gate Checklist STA077565 | creates items (same fields and idempotency key as SG-TEST Gate Items) |
-| G1 hand-over + G2 checks | 3. Lab Scale Development VEN417614 | sg_enabled, checkpoint_status, sg_l8_ok |
-| Status category guard | 1. Project Query PRO348491 | sg_enabled, sg_cleared_stage |
+| G1 hand-over + G2 checks | 3. Lab Scale Development VEN417614 | read only (V4.1 workflow guard) |
+| Status category guard | 1. Project Query PRO348491 | read only (V4.1 workflow guard) |
+
+V4.1 workflow guard: Project Query and Lab Scale run their edit workflows on every save and act on the record's
+current values (Project Query: emails, RM-norms tasks, duplicate Project Tracker records and a Product Database
+record on every edit; Lab Scale: 28 email steps, unchecked). Until those workflows are guarded, no command writes
+their fields (`profiles.WORKFLOW_GUARDED`): `status` still reads both (Lab Scale ownership counts for G1) and shows
+"not written (workflow guard)" as info; `seed-fx` creates no Lab Scale record.
 
 ```
 python -m stagegate.cli seed-fx fixtures\FX-6.json --profile crams          # TEST ONLY, SG_TEST_CODES only
@@ -54,9 +65,10 @@ python -m stagegate.cli open-gate --project O459E6 --gate G2 --profile crams
 ```
 crams always takes `--project` (Clappia is the source of truth; no fixture). `--dry-run` reads but writes nothing.
 Guards: `SG_ENABLED=true`; the code must be in `data/sg_allowlist.txt` (`--allow-live` does not override it; refused
-before any API call; `seed-fx` uses `SG_TEST_CODES` instead, so test data never reaches a real project); the Project Tracker record must have sg_enabled = Yes; pilot allowlist on the 11 role fields and every item
-owner/approver. Never creates or deletes Project Tracker / Lab Scale / Project Query records (seed-fx's one Lab
-Scale create excepted), never writes end_applic_1, Project Tracker sg_enabled or any Send to / Send for field.
+before any API call; `seed-fx` uses `SG_TEST_CODES` instead, so test data never reaches a real project); the Project Tracker record must have sg_enabled = Yes; every item
+owner/approver is on `data/clappia_signers.txt` (V4.1; `seed-fx` keeps `pilot_allowlist`). Never creates or deletes Project Tracker / Lab Scale / Project Query records (seed-fx's one Lab
+Scale create excepted, and blocked by the workflow guard), never writes end_applic_1, Project Tracker sg_enabled, any Send to / Send for field,
+task_for_r_1 / task_for_p, current_st_2 / current_st_3 or Checklist finance_sent.
 Kickoff risks come from the Project Tracker repeating section (`stagegate/risks.py`); the row's stage is the
 rule's `stage` in `data/flag_rules_g1.yaml`, unknown rules are skipped and reported.
 G1 Green = all G1 items closed + send_to_rd = Yes + Lab Scale ownership_accepted = Accepted;
@@ -83,8 +95,31 @@ python -m stagegate baseline --profile crams --codes codes.txt --live    # write
   `inject` / `open-gate` refuse to create items for such a gate.
 - A baselined gate counts as ready (sg_g1_ready / sg_g2_ready = Yes) in `baseline` and `status`, so Clappia does not
   block its hand-off toggle. The current gate stays No until its items are closed.
-- Items are held (gate fields only) while an item's owner or approver has no email after the `data/settings.yaml`
-  fallbacks, or while an email is not on `pilot_allowlist`. Run it again once fixed: the missing items are created.
+- Items are held (gate and role fields only) while nobody on `data/clappia_signers.txt` can sign one of their roles
+  (V4.1). Run it again once fixed: the missing items are created.
+
+### Roles and sign-off (V4.1)
+
+Each role has a **done-by** person (any employee) and a **signer** (a Clappia user on `data/clappia_signers.txt`).
+Items get `owner_email` / `approver_email` = the signer, and `done_by` = "<name> <email>" of the person who does the
+work (Checklist field, written on create only). Signer = the done-by person if they are a Clappia user, else:
+
+| Role | Signer fallback |
+|---|---|
+| Project Lead | sales.crams@covvalent.com |
+| Chemist, Analytical lead, Costing | rd_lead_email |
+| Procurement | procurement_email |
+| Sponsor | founder_approver_email |
+
+Costing (L-7) is done and signed by the R&D lead (no BD POC fallback); the finance email is a Clappia workflow.
+- Empty role fields (sponsor, project lead, R&D lead, analytical lead, procurement, process lead) are filled from
+  `data/crams_roles.yaml`. Create-only: a field that holds a value is never overwritten (re-checked just before the edit).
+- An empty chemist_email gets the ELN author with the most experiments on the project in the last 60 days (else the
+  most overall), mapped by `data/eln_authors.yaml`; `ELN_API_BASE` in `.env` (default: the Azure ELN API). When the
+  script fills it, a `C0-0` "Confirm chemist" Note asks the R&D lead to confirm or change it (created once). No
+  experiments or an unknown author: left empty and reported; ELN down: a warning, the run continues. G3 projects have
+  no checklist for that Note, so their suggestion is shown, not written.
+- The dry run shows done-by → signer per role, the chemist source, the role fields it would fill and a one-line-per-project table.
 - Re-runs create nothing twice and never move a project that has already moved on.
 - `status` refuses G3 projects until V5.
 

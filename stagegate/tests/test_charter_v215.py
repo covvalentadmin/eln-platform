@@ -235,7 +235,7 @@ def test_cli_settings_error_one_line_exit_2(tmp_path, monkeypatch, capsys, argv)
     monkeypatch.setenv("SG_ENABLED", "true")
     argv = [str(ROOT / "fixtures" / "FX-1.json") if a == "FX" else a for a in argv]
     code, out, err = run_cli(argv, capsys)
-    assert code == 2 and out == ""
+    assert code == 2 and out == ("" if argv[0] == "preview" else "Clappia API calls this run: 0 (reads 0, writes 0)\n")   # V4.1 counter
     assert err.splitlines() == ["settings error: settings.yaml: fields in both people_fields and system_fields: ['volume']"]
     assert "Traceback" not in err
 

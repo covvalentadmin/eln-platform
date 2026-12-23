@@ -86,8 +86,9 @@ COMMANDS = {
     "crams inject": (tc.world, crams.run_inject, (tc.PC,), tc.ENV, [16]),
     "crams open-gate": (g1_passed_world, crams.run_open_gate, (tc.PC, "G2"), tc.ENV, [19, 1]),
     "crams carry-forward": (lambda: g1_passed_world("G2 Sample"), crams.run_carry_forward, (tc.PC, "G2"), tc.ENV, [2]),
-    "crams seed-fx": (seed_fx_world, crams.run_seed_fx, (str(tc.FX6),), tc.ENV, [1, 1]),
-    "crams status": (crams_status_world, crams.run_status, (tc.PC,), tc.ENV, [3]),
+    # V4.1 workflow guard: seed-fx creates no Lab Scale record, status writes only Project Tracker
+    "crams seed-fx": (seed_fx_world, crams.run_seed_fx, (str(tc.FX6),), tc.ENV, [1]),
+    "crams status": (crams_status_world, crams.run_status, (tc.PC,), tc.ENV, [1]),
     "test inject": (ti.FakeClappia, run_inject, (str(ti.FX / "FX-1.json"),), ti.ENV, [18]),
     "test open-gate": (sg_open_gate_world, run_open_gate, ("FX-1", "G2"), ti.ENV, [18, 1]),
     "test status": (sg_status_world, run_status, (None, "FX-1"), ti.ENV, [2]),
@@ -169,7 +170,6 @@ def test_open_gate_stage_not_moved_while_items_unseen(name, items_app, project_a
 
 @pytest.mark.parametrize("name,app,sid,field", [
     ("crams status", PROJECT_TRACKER, "PT1", "traffic_light"),
-    ("crams status", PROJECT_QUERY, "PQ1", "sg_enabled"),
     ("crams seed-fx", PROJECT_TRACKER, "PT1", "risk_evidence")])
 def test_stale_edit_is_unseen_and_names_the_fields(name, app, sid, field):
     """The record is found, but with the values from before the edit."""
@@ -179,8 +179,12 @@ def test_stale_edit_is_unseen_and_names_the_fields(name, app, sid, field):
     assert code == EXIT_ERRORS and f"{sid} (old values in " in line and field in line
 
 
-def test_seed_fx_lookup_reads_back_as_label_like_live():
-    """Live 2026-12-16: get_data_f_1 is written as the Project Tracker ID, read as "<name>####<code>"."""
+def test_seed_fx_lookup_reads_back_as_label_like_live(monkeypatch):
+    """Live 2026-12-16: get_data_f_1 is written as the Project Tracker ID, read as "<name>####<code>".
+    (The Lab Scale create path, with the V4.1 workflow guard off.)"""
+    from stagegate import profiles
+    monkeypatch.setattr(profiles, "WORKFLOW_GUARDED", {})
+    monkeypatch.setattr(crams, "WORKFLOW_GUARDED", {})
     fake = seed_fx_world()
 
     def live(url, headers, body, timeout):

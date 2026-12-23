@@ -15,7 +15,7 @@ from stagegate.engine import Item, load_library
 from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED
 from stagegate.profiles import (CHECKLIST, LAB_SCALE, LS_KEY, LS_LOOKUP, PROJECT_QUERY, PROJECT_TRACKER,
                                 PT_RISK_FIELDS, RISK_SELECT_FIELDS,
-                                PT_ROLE_FIELDS, PT_WRITES, SELECT_FIELDS, GuardedWriter, WriteRefused,
+                                PT_ROLE_FIELDS, PT_WRITES, SELECT_FIELDS, WORKFLOW_GUARDED, GuardedWriter, WriteRefused,
                                 crams_settings, next_cleared, parse_test_codes, rfv, same, stage_rank, value,
                                 write_problems)
 from stagegate.risks import RiskShapeError, copies, parse_risks
@@ -89,9 +89,17 @@ class LiveFake:
             r = next(r for r in recs if r["submissionId"] == body["submissionId"])
             r["submissionFieldValues"].update(vals)
             return {}
-        conds = body.get("filters", {}).get("queries", [{}])[0].get("conditions", []) if body.get("filters") else []
-        out = [r for r in recs if all(value(r["submissionFieldValues"].get(c["key"])) == c["value"] for c in conds)]
+        out = [r for r in recs if matches(body.get("filters"), r["submissionFieldValues"])]
         return {"submissions": json.loads(json.dumps(out))}
+
+
+def matches(q, vals) -> bool:
+    """A Clappia filter (nested queries / conditions, each with operator AND or OR; EQ conditions) on one record."""
+    if not q:
+        return True
+    parts = [value(vals.get(c["key"])) == c["value"] for c in q.get("conditions", [])]
+    parts += [matches(sub, vals) for sub in q.get("queries", [])]
+    return (any if q.get("operator") == "OR" else all)(parts) if parts else True
 
 
 def pt_record(**changes):
@@ -148,7 +156,7 @@ def item(fake, item_id):
 def test_field_map_and_allowlists():
     it = Item(PC, "G1", "X", "Core template", "t", "c", "Critical", kickoff_score=4)
     from stagegate.profiles import CHECKLIST_FIELDS
-    assert set(it.to_clappia()) == CHECKLIST_FIELDS
+    assert set(it.to_clappia()) == CHECKLIST_FIELDS - {"done_by"}    # done_by: crams only (signoff.CramsItem)
     assert PT_WRITES == {"sg_current_gate", "traffic_light", "open_critical", "open_standard", "unacked_notes",
                          "sg_blockers", "checkpoint_status", "sg_g1_ready", "sg_g2_ready", "sg_cleared_stage",
                          "last_engine_run"}
@@ -165,8 +173,11 @@ def test_field_map_and_allowlists():
     ("engine", "create", PROJECT_TRACKER, {"traffic_light"}, "may not create Project Tracker"),
     ("engine", "create", LAB_SCALE, {"sg_enabled"}, "may not create Lab Scale"),
     ("engine", "create", PROJECT_QUERY, {"sg_enabled"}, "may not create Project Query"),
-    ("engine", "edit", LAB_SCALE, {"ownership_accepted"}, "not in the Lab Scale edit allowlist"),
-    ("engine", "edit", PROJECT_QUERY, {"current_st_2"}, "not in the Project Query edit allowlist"),
+    ("engine", "edit", LAB_SCALE, {"ownership_accepted"}, "may not edit Lab Scale"),          # V4.1 workflow guard
+    ("engine", "edit", PROJECT_QUERY, {"current_st_2"}, "may not edit Project Query"),
+    ("engine", "edit", LAB_SCALE, {"sg_enabled", "checkpoint_status", "sg_l8_ok"}, "may not edit Lab Scale"),
+    ("engine", "edit", PROJECT_QUERY, {"sg_enabled", "sg_cleared_stage"}, "may not edit Project Query"),
+    ("seed", "create", LAB_SCALE, {"get_data_f_1", "sg_enabled"}, "its workflow is not guarded yet"),
     ("engine", "create", CHECKLIST, {"item_id", "ticked"}, "not in the Checklist create allowlist"),
     ("engine", "edit", CHECKLIST, {"ticked"}, "may not edit Checklist"),
     ("seed", "edit", PROJECT_TRACKER, {"objectives", "send_to_rd"}, "Send to / Send for"),
@@ -188,11 +199,13 @@ def test_writer_refuses_before_any_api_call(mode, op, app, fields, why):
 
 
 def test_writer_allows_exactly_the_allowlists():
-    assert write_problems("engine", "edit", PROJECT_TRACKER, PT_WRITES) == []
-    assert write_problems("engine", "edit", LAB_SCALE, {"sg_enabled", "checkpoint_status", "sg_l8_ok"}) == []
-    assert write_problems("engine", "edit", PROJECT_QUERY, {"sg_enabled", "sg_cleared_stage"}) == []
-    assert write_problems("seed", "create", LAB_SCALE, {"get_data_f_1", "sg_enabled"}) == []
+    assert write_problems("engine", "edit", PROJECT_TRACKER, PT_WRITES) == []   # incl. PT's own sg_cleared_stage,
+    assert write_problems("seed", "create", LAB_SCALE, {"get_data_f_1"}) == []  # checkpoint_status (per-app guard)
     assert write_problems("seed", "create", LAB_SCALE, {"project_fo", "sg_enabled"})  # pulled field: never sent
+    # V4.1: no mode, no operation writes the Lab Scale / Project Query fields while their workflows are unguarded
+    for (mode, op, app) in [(m, o, a) for m in ("engine", "seed", "baseline") for o in ("create", "edit")
+                            for a in (LAB_SCALE, PROJECT_QUERY)]:
+        assert write_problems(mode, op, app, WORKFLOW_GUARDED[app]), (mode, op, app)
 
 
 def test_value_reads_null_as_empty_and_numbers_compare_as_numbers():
@@ -275,10 +288,12 @@ def test_sg_enabled_not_yes_refused_no_writes():
     assert fake.writes() == []
 
 
-def test_pilot_guard_role_fields_only_client_contacts_ignored():
+def test_signer_guard_role_without_signer_refused_client_contacts_ignored():
+    """V4.1: the BD POC has no signer fallback, so a BD POC outside clappia_signers.txt cannot sign."""
     fake = world(pt=pt_record(bd_poc_email="outsider@covvalent.com"))
     code, out = call(crams.run_inject, fake, PC)
-    assert code == EXIT_REFUSED and "outsider@covvalent.com" in out and "someone@client" not in out
+    assert code == EXIT_REFUSED and "sign-off problem(s)" in out and "someone@client" not in out
+    assert "BD POC: done by outsider@covvalent.com (not a Clappia signer); no signer fallback" in out
     assert fake.writes() == []
     code, _ = call(crams.run_inject, world(), PC)   # client_poc_4 holds a client address: not checked
     assert code == EXIT_OK
@@ -332,20 +347,21 @@ def test_status_fresh_g1_red_and_rerun_no_change():
     assert "HARD STOP: DF-R5" in pt["sg_blockers"] and pt["last_engine_run"]
     (pt_edit,) = fake.edits(PROJECT_TRACKER)
     assert set(pt_edit["data"]) <= PT_WRITES and "sg_enabled" not in pt_edit["data"]
-    assert rfv(fake.rec(LAB_SCALE, "LS1"))["checkpoint_status"] == "No — G1 not cleared"
-    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "No"
-    pq = rfv(fake.rec(PROJECT_QUERY, "PQ1"))
-    assert pq["sg_enabled"] == "Yes" and pq["sg_cleared_stage"] == "Proposal"
+    # V4.1: Lab Scale and Project Query are read, never written (their workflows run on every edit)
+    assert fake.edits(LAB_SCALE) == [] and fake.edits(PROJECT_QUERY) == []
+    assert "info         Lab Scale  -- not written (workflow guard); record(s) with project_fo O459E6: LS1" in out
+    assert "info         Project Query  -- not written (workflow guard); record(s) with project_co O459E6: PQ1" in out
     n = len(fake.writes())
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and len(fake.writes()) == n and out.count("no change") == 3
+    assert code == EXIT_OK and len(fake.writes()) == n and out.count("no change") == 1
 
 
 def test_status_without_lab_scale_skips_and_reports():
     fake = world(lab=False)
     call(crams.run_inject, fake, PC)
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and "no Lab Scale record with project_fo O459E6; not written" in out
+    assert code == EXIT_OK and "info         Lab Scale  -- not written (workflow guard); record(s) with project_fo " \
+                               "O459E6: none" in out and "error=0, info=2" in out
     assert "missing: open G1 items, Send to R&D, Lab Scale ownership (no Lab Scale record)" in out
 
 
@@ -361,7 +377,7 @@ def test_status_g1_green_clears_lab_sample():
     pt = pt_vals(fake)
     assert pt["traffic_light"] == "Green" and pt["sg_cleared_stage"] == "Lab Sample"
     assert pt["checkpoint_status"] == "No — G2 not opened"
-    assert rfv(fake.rec(PROJECT_QUERY, "PQ1"))["sg_cleared_stage"] == "Lab Sample"
+    assert fake.edits(PROJECT_QUERY) == [] and fake.edits(LAB_SCALE) == []   # V4.1 workflow guard
 
 
 def test_status_cleared_stage_never_moves_back_when_items_reopen():
@@ -384,19 +400,15 @@ def test_status_end_application_quirk_skips_and_continues():
     assert all("end_applic_1" not in b.get("data", {}) for _, b in fake.writes())
 
 
-def test_status_project_query_id_mismatch_skipped():
-    fake = world(pt=pt_record(**{"@get_data_f": "OTHER"}))
+@pytest.mark.parametrize("pt,pq", [(pt_record(**{"@get_data_f": "OTHER"}), None),          # id mismatch
+                                   (None, {"project_co": PC, "current_st_2": "Lab Sample"}),   # past cleared
+                                   (None, None)])                                               # writable before V4.1
+def test_status_never_writes_project_query_or_lab_scale(pt, pq):
+    fake = world(pt=pt, pq=pq)
     call(crams.run_inject, fake, PC)
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and "does not match Project Tracker @get_data_f 'OTHER'" in out
-    assert fake.edits(PROJECT_QUERY) == []
-
-
-def test_status_project_query_stage_guard_precheck():
-    fake = world(pq={"project_co": PC, "current_st_2": "Lab Sample"})
-    call(crams.run_inject, fake, PC)
-    code, out = call(crams.run_status, fake, PC)
-    assert "sg_stage_guard would reject" in out and fake.edits(PROJECT_QUERY) == []
+    assert code == EXIT_OK and fake.edits(PROJECT_QUERY) == [] and fake.edits(LAB_SCALE) == []
+    assert out.count("not written (workflow guard)") == 2
 
 
 def test_status_dry_run_reads_only():
@@ -534,17 +546,10 @@ def test_open_gate_refused_until_g1_passed_then_opens_g2():
     g2 = [c["data"] for c in fake.creates()][16:]
     assert len(g2) == 17 and all(d["gate"] == ["G2"] for d in g2)
     assert [e["data"] for e in fake.edits(PROJECT_TRACKER)] == [{"sg_current_gate": ["G2 Sample"]}]
-    # status at G2: experiments-may-start text; L-8 decides sg_l8_ok
+    # status at G2: experiments-may-start text; Lab Scale (sg_l8_ok) not written while its workflow is unguarded
     code, out = call(crams.run_status, fake, PC)
     assert pt_vals(fake)["checkpoint_status"].startswith("No — open:")
-    for r in fake.apps[CHECKLIST]:
-        if r["submissionFieldValues"]["item_id"] == ["L-8"]:
-            decide(r["submissionFieldValues"], "Approve with conditions")          # unsigned: not OK yet
-    call(crams.run_status, fake, PC)
-    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "No"
-    item(fake, "L-8")["approver_signature"] = [SIGNATURE]
-    call(crams.run_status, fake, PC)
-    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "Yes"
+    assert fake.edits(LAB_SCALE) == [] and "sg_l8_ok" not in rfv(fake.rec(LAB_SCALE, "LS1"))
 
 
 # ---------------------------------------------------------------- V3.2: carry-forward
@@ -666,7 +671,26 @@ def seed_world():
     return f
 
 
-def test_seed_fx_writes_only_seed_fields_and_creates_lab_scale():
+@pytest.fixture
+def unguarded(monkeypatch):
+    """The Lab Scale create path as it works once the Lab Scale workflow is guarded (V4.1: it is not yet, so
+    WORKFLOW_GUARDED blocks every Lab Scale write; see test_seed_fx_creates_no_lab_scale_while_guarded)."""
+    from stagegate import profiles
+    monkeypatch.setattr(profiles, "WORKFLOW_GUARDED", {})
+    monkeypatch.setattr(crams, "WORKFLOW_GUARDED", {})
+
+
+def test_seed_fx_creates_no_lab_scale_while_guarded():
+    fake = seed_world()
+    code, out = call(crams.run_seed_fx, fake, str(FX6))
+    assert code == EXIT_OK, out
+    assert fake.creates(LAB_SCALE) == [] and [e["appId"] for e in fake.edits()] == [PROJECT_TRACKER]
+    assert "info         Lab Scale  -- not created (workflow guard)" in out
+    code, out = call(crams.run_seed_fx, fake, str(FX6), dry_run=True)
+    assert "not created (workflow guard)" in out and "would create=0" in out
+
+
+def test_seed_fx_writes_only_seed_fields_and_creates_lab_scale(unguarded):
     fake = seed_world()
     code, out = call(crams.run_seed_fx, fake, str(FX6))
     assert code == EXIT_OK, out
@@ -706,7 +730,7 @@ def test_live_fake_rejects_flat_dropdown_lists_in_risk_section_like_clappia():
         client.create_submission(LAB_SCALE, {"project_fo": PC, "sg_enabled": ["Yes"]})
 
 
-def test_seed_fx_lab_scale_readback_waits_for_lookup_to_fill():
+def test_seed_fx_lab_scale_readback_waits_for_lookup_to_fill(unguarded):
     """Live: project_fo is filled a moment after the create; the read-back retries (read only)."""
     fake = seed_world()
     real = fake.__call__
@@ -768,7 +792,7 @@ def test_seed_fx_refuses_send_fields(tmp_path):
     assert code == EXIT_REFUSED and "not role or charter fields" in out and fake.calls == []
 
 
-def test_seed_fx_lab_scale_create_rejected_is_reported_not_retried():
+def test_seed_fx_lab_scale_create_rejected_is_reported_not_retried(unguarded):
     fake = seed_world()
     fake.fail[("/submissions/create", LAB_SCALE)] = "HTTP 400: process_wr is required"
     code, out = call(crams.run_seed_fx, fake, str(FX6))

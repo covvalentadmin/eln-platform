@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -24,8 +25,14 @@ from typing import Callable, Mapping, Optional
 
 DEFAULT_BASE_URL = "https://api-public-v4.clappia.com"
 DEFAULT_DOTENV = Path(__file__).resolve().parent.parent / ".env"
-PAGE_SIZE = 100
+# Largest page: the Clappia connector's getSubmissions schema caps page_size at 1000 (developer.clappia.com could
+# not be read on 22 Dec 2026). If the public API rejects it, the client drops to FALLBACK_PAGE_SIZE once per run;
+# if it silently serves fewer, see _more_pages().
+PAGE_SIZE = 1000
+FALLBACK_PAGE_SIZE = 100
+CAP_STEP = 50    # a short page whose length is a multiple of this may be a server cap, not the end
 MAX_PAGES = 200  # hard stop against a pagination loop
+PAGE_SIZE_ERROR = re.compile(r"page.?size", re.IGNORECASE)
 
 # transport(url, headers, body_dict, timeout) -> parsed JSON dict. Swapped out in tests.
 Transport = Callable[[str, dict, dict, float], dict]
@@ -33,6 +40,30 @@ Transport = Callable[[str, dict, dict, float], dict]
 
 class ClappiaError(RuntimeError):
     pass
+
+
+# ---------------------------------------------------------------- API call counter
+# Every HTTP request counts (each getSubmissions page, each create/edit), sent whether or not it then failed:
+# the workplace has a per-cycle API quota. cli.main resets it and prints it at the end of every Clappia command.
+_calls = 0
+_reads = 0   # of which getSubmissions pages
+
+
+def call_count() -> int:
+    return _calls
+
+
+def read_count() -> int:
+    return _reads
+
+
+def reset_call_count() -> None:
+    global _calls, _reads
+    _calls = _reads = 0
+
+
+def count_line() -> str:
+    return f"Clappia API calls this run: {_calls} (reads {_reads}, writes {_calls - _reads})"
 
 
 # ---------------------------------------------------------------- config
@@ -115,6 +146,8 @@ class ClappiaClient:
             raise ClappiaError("CLAPPIA_API_KEY is not set")
         self.cfg = cfg
         self._transport = transport
+        self.calls = 0  # requests sent by this client (the run total is call_count())
+        self.page_size = None  # set to FALLBACK_PAGE_SIZE if the API rejects PAGE_SIZE
 
     def __repr__(self) -> str:  # never expose the key
         return f"ClappiaClient(base_url={self.cfg.base_url!r}, workplace_id={self.cfg.workplace_id!r})"
@@ -123,6 +156,10 @@ class ClappiaClient:
         headers = {"x-api-key": self.cfg.api_key, "Content-Type": "application/json"}
         payload = {"workplaceId": self.cfg.workplace_id,
                    "requestingUserEmailAddress": self.cfg.user_email, **body}
+        global _calls, _reads
+        _calls += 1
+        _reads += path == "/submissions/getSubmissions"
+        self.calls += 1
         out = self._transport(f"{self.cfg.base_url}{path}", headers, payload, self.cfg.timeout)
         if isinstance(out, dict) and out.get("error"):
             raise ClappiaError(f"{path}: {out['error']}")
@@ -138,29 +175,56 @@ class ClappiaClient:
     def edit_submission(self, app_id: str, submission_id: str, data: dict) -> None:
         self._post("/submissions/edit", {"appId": app_id, "submissionId": submission_id, "data": data})
 
-    def get_submissions(self, app_id: str, equals: Optional[dict] = None) -> list:
-        """All submissions in app_id whose custom fields equal `equals` (AND). Follows pagination."""
-        conditions = [{"operator": "EQ", "filterKeyType": "CUSTOM", "key": k, "value": str(v)}
-                      for k, v in (equals or {}).items()]
-        body = {"appId": app_id, "pageSize": PAGE_SIZE, "forward": True}
-        if conditions:
-            body["filters"] = {"queries": [{"queries": [], "conditions": conditions, "operator": "AND"}],
-                               "conditions": [], "operator": "AND"}
+    def get_submissions(self, app_id: str, equals: Optional[dict] = None, any_of: Optional[list] = None) -> list:
+        """All submissions in app_id whose custom fields equal `equals` (AND) and, with any_of, match at least one
+        (field, value) pair of it (OR). Follows pagination."""
+        queries = []
+        if any_of:
+            queries.append({"queries": [], "conditions": [_eq(k, v) for k, v in any_of], "operator": "OR"})
+        if equals:
+            queries.append({"queries": [], "conditions": [_eq(k, v) for k, v in equals.items()], "operator": "AND"})
+        body = {"appId": app_id, "forward": True}
+        if queries:
+            body["filters"] = {"queries": queries[::-1], "conditions": [], "operator": "AND"}
+        results = self._pages(app_id, body)
+        # The client-side re-check is authoritative (server EQ on Select fields is not trusted).
+        return [s for s in results
+                if all(fv(s).get(k, "") == norm_value(v) for k, v in (equals or {}).items())
+                and (not any_of or any(fv(s).get(k, "") == norm_value(v) for k, v in any_of))]
+
+    def _pages(self, app_id: str, body: dict) -> list:
         results, last = [], None
         for _ in range(MAX_PAGES):
-            page_body = dict(body, lastSubmissionId=last) if last else body
-            out = self._post("/submissions/getSubmissions", page_body)
+            size = self.page_size or PAGE_SIZE
+            page_body = dict(body, pageSize=size, **({"lastSubmissionId": last} if last else {}))
+            try:
+                out = self._post("/submissions/getSubmissions", page_body)
+            except ClappiaError as ex:
+                if last is None and size > FALLBACK_PAGE_SIZE and PAGE_SIZE_ERROR.search(str(ex)):
+                    self.page_size = FALLBACK_PAGE_SIZE   # rejected page size: once per client, then 100
+                    continue
+                raise
             page = out.get("submissions") or []
             results.extend(page)
             nxt = out.get("lastSubmissionId")
-            if len(page) < PAGE_SIZE or not nxt or nxt == last:
+            if not nxt or nxt == last or not _more_pages(len(page), size):
                 break
             last = nxt
         else:
             raise ClappiaError(f"getSubmissions on {app_id} exceeded {MAX_PAGES} pages")
-        # The client-side re-check is authoritative (server EQ on Select fields is not trusted).
-        return [s for s in results
-                if all(fv(s).get(k, "") == norm_value(v) for k, v in (equals or {}).items())]
+        return results
+
+
+def _eq(key: str, value) -> dict:
+    return {"operator": "EQ", "filterKeyType": "CUSTOM", "key": key, "value": str(value)}
+
+
+def _more_pages(n: int, size: int) -> bool:
+    """After a page of n records asked for with pageSize=size: is there possibly another page? A full page: yes.
+    A short page usually ends the read, but if the API serves fewer than asked (a cap below PAGE_SIZE), a short
+    page of a round length (a multiple of CAP_STEP) cannot be told from the end: ask once more rather than miss
+    records (a missed Checklist record would be created twice)."""
+    return n >= size or (n > 0 and n % CAP_STEP == 0)
 
 
 def norm_value(value) -> str:

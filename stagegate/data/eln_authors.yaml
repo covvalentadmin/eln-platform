@@ -1,0 +1,9 @@
+# crams profile (V4.1): ELN experiment author (username) -> Covvalent email, for the Chemist role.
+# An author not listed here leaves chemist_email empty; baseline reports it and tries again next run.
+version: 1
+authors:
+  Atul_N: atul.nipate@covvalent.com
+  Debashis_M: debashis.majee@covvalent.com
+  Kamlesh_S: kamlesh.singh@covvalent.com
+  Kriti_O: kriti.ojha@covvalent.com
+  Madhava_R: Madhava.Rao@covvalent.com

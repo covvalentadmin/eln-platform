@@ -1,0 +1,13 @@
+# crams profile (V4.1): the Clappia users who may sign checklist items (owner_email / approver_email).
+# One address per line; # starts a comment; compared without case. Replaces settings.yaml pilot_allowlist
+# for crams; the test profile keeps pilot_allowlist. Decided 22 Dec 2026.
+devendar.vanga@covvalent.com
+sales.crams@covvalent.com
+sanchit.lashkari@covvalent.com
+team.supply@covvalent.com
+finance@covvalent.com
+akash.shelke@covvalent.com
+sharad.surase@covvalent.com
+harendra.thakur@covvalent.com
+process.engineering@covvalent.com
+aqeedat.kaur.sandhu@covvalent.com

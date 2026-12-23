@@ -6,8 +6,9 @@ its kickoff risks are read from the Project Tracker record; there is no fixture 
 
 Guards, all before any API call: SG_ENABLED=true; the project code is in data/sg_allowlist.txt (V4; --allow-live
 does not override it. seed-fx: SG_TEST_CODES instead). After the reads, before any write: the Project Tracker record is
-exactly one and has sg_enabled = Yes; the pilot allowlist covers the 11 role fields and every item
-owner/approver.
+exactly one and has sg_enabled = Yes; every item owner/approver is a Clappia signer (V4.1, signoff.py:
+data/clappia_signers.txt replaces settings.yaml pilot_allowlist for crams; seed-fx keeps pilot_allowlist). Role
+fields hold the people who do the work and are not checked against any list.
 
 Gates:
   G1 Green: every G1 item closed + G1 decided + Lab Scale ownership_accepted = Accepted
@@ -29,28 +30,30 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
 from stagegate.engine import Item, build_checklist, build_core_items, load_library
 from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, guard_enabled, load_config,
                               to_payload)
 from stagegate.pilot import entry_violations, refuse
-from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, L8_ITEM, L8_OK_STATUSES, LAB_SCALE,
-                                LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, MULTI_SELECT, PQ_CATEGORY,
-                                PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED, PT_GATE,
-                                PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_QUERY_LINK, PT_RISK_FIELDS, PT_ROLE_FIELDS,
-                                PT_SEND, PT_SWITCH, READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS,
-                                SELECT_FIELDS, STAGE_RANK, GuardedWriter, WriteRefused, changed, crams_settings,
-                                load_allowlist, next_cleared, parse_test_codes, rfv, split_baselined,
-                                stage_rank, value)
+from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, LAB_SCALE, LABEL_GATES, LS_KEY, LS_LOOKUP,
+                                LS_OWNERSHIP, MULTI_SELECT, PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER,
+                                PT_CHARTER_FIELDS, PT_CLEARED, PT_GATE, PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK,
+                                PT_MARKER, PT_RISK_FIELDS, PT_ROLE_FIELDS, PT_SEND, PT_SWITCH, READY_FIELD,
+                                RISK_MAX_COPIES, RISK_SELECT_FIELDS, SELECT_FIELDS, STAGE_RANK, WORKFLOW_GUARDED,
+                                GuardedWriter, WriteRefused, changed, crams_settings, load_allowlist, next_cleared,
+                                parse_test_codes, rfv, split_baselined, value)
 from stagegate.readback import TARGET, ReadBack
 from stagegate.readiness import evaluate, experiments_may_start
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
+from stagegate.signoff import assign_signers, item_problems, load_signers, record_problems, refuse_unsigned
 from stagegate.status import utc_stamp
 
 END_APP_FIELD = "end_applic_1"
@@ -152,25 +155,17 @@ def engine_project(rec: dict, pc: str) -> dict:
     return {**rfv(rec), "project_code": pc}
 
 
-def role_entries(pc: str, pm: dict) -> list:
-    return [(f"Project Tracker {pc}", f, pm.get(f, "")) for f in PT_ROLE_FIELDS]
-
-
-def item_entries(items) -> list:
-    """(where, field, value) for item owner/approver emails; items are engine Items or record dicts."""
-    out = []
-    for it in items:
-        d = it if isinstance(it, dict) else {"idempotency_key": it.idempotency_key, "owner_email": it.owner_email,
-                                             "approver_email": it.approver_email}
-        where = f"Checklist item {d.get('idempotency_key') or d.get('item_id', '?')}"
-        out += [(where, "owner_email", d.get("owner_email", "")), (where, "approver_email", d.get("approver_email", ""))]
-    return out
+def unsigned(items) -> list:
+    """V4.1: why items (CramsItems from assign_signers, or carry-forward Items) cannot be signed; empty: they can."""
+    signers = load_signers()
+    return item_problems(items) + record_problems([it for it in items if not hasattr(it, "problems")], signers)
 
 
 def _render(rows, out, dry_run: bool, keys_live=("created", "updated", "skipped", "error")):
     for s, t, d in rows:
         print(f"  {s:12} {t}" + (f"  -- {d}" if d else ""), file=out)
     keys = ["would create", "would update", "skipped", "error"] if dry_run else list(keys_live)
+    keys += ["info"] if any(s == "info" for s, _, _ in rows) else []
     totals = ", ".join(f"{k}={sum(1 for s, _, _ in rows if s == k)}" for k in keys)
     print(f"\nsummary{' (DRY RUN, read only, nothing written)' if dry_run else ''}: {totals}", file=out)
 
@@ -179,10 +174,11 @@ def _is_end_app_error(ex: Exception) -> bool:
     return END_APP_FIELD in str(ex)
 
 
-def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack) -> bool:
+def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack, confirm: bool = True) -> bool:
     """Create the checklist items whose idempotency_key is not in `existing` (every payload is checked
     against the allowlist first, so a refusal happens before the first write), then read them back.
-    False if a created item is still not visible."""
+    False if a created item is still not visible. confirm=False: registered on rb only; the caller reads back
+    (baseline: once for every project)."""
     sel = SELECT_FIELDS[CHECKLIST]
     payloads = [(it, to_payload(it.to_clappia(), sel)) for it in items if it.idempotency_key not in existing]
     for _, p in payloads:
@@ -203,7 +199,7 @@ def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack) -> bool:
             rb.wrote(CHECKLIST, "Checklist item", sid, p)
         except ClappiaError as ex:
             rows.append(("error", target, str(ex)))
-    return _confirm(rb, rows)
+    return _confirm(rb, rows) if confirm else True
 
 
 # ---------------------------------------------------------------- inject
@@ -247,9 +243,10 @@ def run_inject(project: str, dry_run: bool = False, allow_live: bool = False, en
     except RiskShapeError as ex:
         print(f"{cmd} refused: {ex}. Nothing written.", file=out)
         return EXIT_REFUSED
-    violations = entry_violations(role_entries(pc, pm) + item_entries(items), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    items = assign_signers(items, pm, lib)
+    problems = unsigned(items)
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
 
     print(f"{cmd} {pc} (crams): {len(items)} checklist items from Project Tracker {rec.get('submissionId', '')}, "
@@ -363,13 +360,6 @@ def checkpoint_text(st: State, current: str) -> str:
     return G2_NOT_OPENED if st.passed("G1") else G1_NOT_CLEARED
 
 
-def l8_ok(records: list) -> str:
-    ok = any(r.get("base_item_id", r.get("item_id")) == L8_ITEM and r.get("gate") == "G2"
-             and r.get("superseded") != "Yes"
-             and r.get("item_status") in L8_OK_STATUSES for r in records)
-    return "Yes" if ok else "No"
-
-
 def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, allow_live: bool = False,
                env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
@@ -383,34 +373,59 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     cfg = _preflight(cmd, pc, allow_live, env, dotenv_path, out)
     if cfg is None:
         return EXIT_REFUSED
-    lib = _library()
+    _library()   # settings errors before the first call
     client = client_factory(cfg)
+    return status_project(client, client, pc, gate, dry_run, now, sleep, out)
+
+
+def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, now, sleep, out,
+                   rb: Optional[ReadBack] = None, report: Optional[dict] = None) -> int:
+    """status of one project. reads: the client, or the run's bulk Snapshot (status --all); writes go to client.
+    rb: None = read back this project's writes here; else the shared ReadBack of status --all, which the caller
+    confirms once for every project (labels then carry the project code).
+    report: filled with gate, light, rows and note for the status --all table."""
+    cmd, report = "status", ({} if report is None else report)
     try:
-        st, prob = read_state(client, pc)
+        st, prob = read_state(reads, pc)
     except ClappiaError as ex:
         print(f"{cmd} {pc}: read failed, nothing written: {ex}", file=out)
+        report["note"] = f"read failed: {ex}"
         return EXIT_ERRORS
     if prob:
         print(f"{cmd} refused: {prob}. Nothing written.", file=out)
+        report["note"] = prob
         return EXIT_REFUSED
     label = st.pm.get(PT_GATE, "")
     current = LABEL_GATES.get(label)
+    if label == GATE_LABELS["G3"] and not any(r.get("gate") == "G3" for r in st.records):
+        # V4.1: no G3 template before V5, so a G3 project (baselined there, or moved on) has nothing to evaluate yet
+        held = split_baselined(st.pm.get(PT_BLOCKERS, ""))[0]
+        rows = [("info", f"Project Tracker {st.pt.get('submissionId', '')}",
+                 ("G3: baselined, no G3 items yet" if held else "G3: no G3 items yet") + "; nothing written")]
+        print(f"{cmd} {pc} G3 (crams): not evaluated", file=out)
+        _render(rows, out, dry_run)
+        report.update(gate="G3", light="-", rows=rows)
+        return EXIT_OK
     if current is None:
         print(f"{cmd} refused: Project Tracker {PT_GATE} {label!r} for {pc} is not one of "
               f"{sorted(k for k in LABEL_GATES if k)} (or empty). Nothing written.", file=out)
+        report["note"] = f"{PT_GATE} {label!r}"
         return EXIT_REFUSED
     if not st.records:
         held = split_baselined(st.pm.get(PT_BLOCKERS, ""))[0]
         print(f"{cmd} {pc}: no checklist items found; run {'baseline' if held else 'inject'} first. "
               "Nothing written.", file=out)
+        report["note"] = "no checklist items"
         return EXIT_ERRORS
     if st.cleared() not in STAGE_RANK:
         print(f"{cmd} refused: Project Tracker {PT_CLEARED} {st.cleared()!r} is not one of {list(STAGE_RANK)}. "
               "Nothing written.", file=out)
+        report["note"] = f"{PT_CLEARED} {st.cleared()!r}"
         return EXIT_REFUSED
-    violations = entry_violations(role_entries(pc, st.pm) + item_entries(st.records), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    problems = record_problems(st.records, load_signers())
+    if problems:
+        refuse_unsigned(cmd, problems, out)
+        report["note"] = "items without a Clappia signer"
         return EXIT_REFUSED
 
     gate = gate or current
@@ -443,7 +458,8 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
 
     rows, writer, ts = [], GuardedWriter(client, "engine"), utc_stamp(now())
     upd = "would update" if dry_run else "updated"
-    rb = read_back(client, pc, sleep, out)
+    own = rb is None
+    rb = read_back(client, pc, sleep, out) if own else rb
 
     def write(app, rec, wanted, label_, stamp=None) -> bool:
         """Edit only the fields that differ. True if the record is now as wanted (or nothing to do)."""
@@ -473,7 +489,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
                 rows.append(("error", target, str(ex)))
             return False
         rows.append((upd, target, shown))
-        rb.wrote(app, label_, sid, diff, MULTI_SELECT.get(app, ()))
+        rb.wrote(app, label_ if own else f"{pc} {label_}", sid, diff, MULTI_SELECT.get(app, ()))
         return True
 
     if gate != current:
@@ -486,51 +502,107 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
                                 "checkpoint_status": checkpoint,
                                 **{READY_FIELD[g]: v for g, v in ready.items()},
                                 PT_CLEARED: cleared}, sel_pt)
-        pt_ok = write(PROJECT_TRACKER, st.pt, pt_wanted, "Project Tracker", stamp="last_engine_run")
-        _write_lab(st, pt_ok, checkpoint, write, rows)
-        _write_query(st, pt_ok, cleared, write, rows)
-        _confirm(rb, rows)
+        write(PROJECT_TRACKER, st.pt, pt_wanted, "Project Tracker", stamp="last_engine_run")
+        _not_written(st, rows)   # V4.1: Lab Scale and Project Query are read, never written (workflow guard)
+        if own:
+            _confirm(rb, rows)
 
     _render(rows, out, dry_run)
+    report.update(gate=gate, light=light, rows=rows)
     return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK
 
 
-def _write_lab(st: State, pt_ok: bool, checkpoint: str, write, rows) -> None:
-    target = "Lab Scale"
-    if not pt_ok:
-        rows.append(("skipped", target, "Project Tracker not written; Lab Scale left as it is"))
-    elif not st.lab:
-        rows.append(("skipped", target, f"no Lab Scale record with {LS_KEY} {st.pc}; not written"))
-    elif len(st.lab) > 1:
-        rows.append(("error", target, f"{len(st.lab)} Lab Scale records for {st.pc}; fix duplicates by hand"))
-    else:
-        write(LAB_SCALE, st.lab[0], to_payload({"sg_enabled": "Yes", "checkpoint_status": checkpoint,
-                                                LS_L8: l8_ok(st.records)}, SELECT_FIELDS[LAB_SCALE]), target)
+STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, PROJECT_QUERY)
+WRITTEN_APPS = ("Project Tracker", "Lab Scale", "Project Query")
+RESULT = {EXIT_OK: "ok", EXIT_REFUSED: "refused", EXIT_ERRORS: "error"}
+FIELD_NAME = re.compile(r"(?:^|, )([A-Za-z_@][\w@]*)=")   # the field=value pairs of a write row
 
 
-def _write_query(st: State, pt_ok: bool, cleared: str, write, rows) -> None:
-    target = "Project Query"
-    link = st.pm.get(PT_QUERY_LINK, "")
-    if not pt_ok:
-        rows.append(("skipped", target, "Project Tracker not written; Project Query left as it is"))
-        return
-    if len(st.query) != 1:
-        rows.append(("skipped", target, f"{len(st.query)} Project Query records with {PQ_KEY} {st.pc}; "
-                                        "expected 1, not written"))
-        return
-    rec = st.query[0]
-    sid = rec.get("submissionId", "")
-    if sid != link:
-        rows.append(("skipped", f"{target} {sid}",
-                     f"does not match Project Tracker {PT_QUERY_LINK} {link!r}; not written"))
-        return
-    category = rfv(rec).get(PQ_CATEGORY, "")
-    if stage_rank(category) > STAGE_RANK[cleared]:
-        rows.append(("skipped", f"{target} {sid}", f"{PQ_CATEGORY} {category!r} is past stage cleared {cleared!r}; "
-                                                   "Clappia sg_stage_guard would reject, not written"))
-        return
-    write(PROJECT_QUERY, rec, to_payload({"sg_enabled": "Yes", PT_CLEARED: cleared},
-                                         SELECT_FIELDS[PROJECT_QUERY]), target)
+def app_cell(rows: list, app: str) -> str:
+    """What status does (or would do) to one app of one project, for the status --all table."""
+    for s, t, d in rows:
+        if t == app or t.startswith(app + " "):
+            if s in ("would update", "updated"):   # count field names: values (sg_blockers) hold commas
+                return f"{s} ({len(FIELD_NAME.findall(d))} field(s))"
+            if s == "skipped" and d == "no change":
+                return "no change"
+            if s == "info":
+                return "info: " + ("workflow guard" if WORKFLOW_GUARD in d else
+                                   "no G3 items yet" if "no G3 items yet" in d else
+                                   "no record" if d.startswith("no ") else d.split(";")[0])
+            return s
+    return "-"
+
+
+def status_table(reports: dict, result: dict, out) -> None:
+    """One line per project: gate, light and what happens to each written app."""
+    w = 24
+    print(f"\n{'project':9} {'gate':4} {'light':6} {'Project Tracker':{w}} {'Lab Scale':{w}} {'Project Query':{w}} "
+          "result", file=out)
+    for pc, r in reports.items():
+        cells = [app_cell(r.get("rows", []), a) for a in WRITTEN_APPS]
+        note = f"  {r['note']}" if r.get("note") else ""
+        print(f"{pc:9} {r.get('gate', '-'):4} {r.get('light', '-'):6} {cells[0]:{w}} {cells[1]:{w}} {cells[2]:{w}} "
+              f"{RESULT[result[pc]]}{note}", file=out)
+
+
+def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
+                   client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
+                   now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                   sleep: Callable[[float], None] = time.sleep) -> int:
+    """status for every project on data/sg_allowlist.txt (V4.1, API quota): the four apps are read once each with
+    an OR filter on the allow-listed codes, every project is evaluated as `status --project` would (same checks,
+    sg_enabled = Yes included; writes only the fields that differ), then each written app is read back once."""
+    out, cmd = _out(out), "status --all"
+    cfg = load_config(env, dotenv_path)
+    if not guard_enabled(cfg, cmd, out):
+        return EXIT_REFUSED
+    codes = load_allowlist()
+    if not codes:
+        print(f"{cmd} refused: data/sg_allowlist.txt is missing or empty. Nothing done.", file=out)
+        return EXIT_REFUSED
+    missing = cfg.missing_for_live()
+    if missing:
+        print(f"Missing config for a live run: {', '.join(missing)}. Nothing done.", file=out)
+        return EXIT_REFUSED
+    _library()   # settings errors before the first call
+    client = client_factory(cfg)
+    snap = Snapshot(client, codes)
+    print(f"{cmd} (crams): {len(codes)} allow-listed project(s){', DRY RUN, read only' if dry_run else ''}",
+          file=out)
+    try:
+        snap.load(*STATUS_APPS)
+    except ClappiaError as ex:
+        print(f"{cmd}: read failed, nothing written: {ex}", file=out)
+        return EXIT_ERRORS
+    rb = ReadBack({app: (lambda app=app: snap.reload(app)) for app in STATUS_APPS}, changed, sleep, out)
+    result, reports = {}, {}
+    for pc in codes:
+        print(f"\n--- {pc}", file=out)
+        reports[pc] = {}
+        result[pc] = status_project(snap, client, pc, None, dry_run, now, sleep, out, rb=rb, report=reports[pc])
+    unseen = rb.confirm() if rb.pending else None
+    if unseen:
+        print(f"\nread-back: error -- {unseen}", file=out)
+    status_table(reports, result, out)
+    by = {k: [pc for pc, c in result.items() if c == k] for k in (EXIT_OK, EXIT_REFUSED, EXIT_ERRORS)}
+    print(f"\n{cmd} summary: ok={len(by[EXIT_OK])}, refused={len(by[EXIT_REFUSED])}"
+          + (f" ({', '.join(by[EXIT_REFUSED])})" if by[EXIT_REFUSED] else "")
+          + f", error={len(by[EXIT_ERRORS])}" + (f" ({', '.join(by[EXIT_ERRORS])})" if by[EXIT_ERRORS] else "")
+          + ("; read-back failed" if unseen else ""), file=out)
+    return EXIT_ERRORS if unseen or by[EXIT_ERRORS] else EXIT_OK
+
+
+WORKFLOW_GUARD_TEXT = "workflow guard"
+WORKFLOW_GUARD = f"not written ({WORKFLOW_GUARD_TEXT})"
+
+
+def _not_written(st: State, rows) -> None:
+    """V4.1: status still READS Lab Scale (ownership, the G1 hand-over) and Project Query, but writes neither:
+    their edit workflows run on every save (profiles.WORKFLOW_GUARDED). One info row each, with what was found."""
+    for target, records, key in (("Lab Scale", st.lab, LS_KEY), ("Project Query", st.query, PQ_KEY)):
+        found = ", ".join(r.get("submissionId", "") for r in records) or "none"
+        rows.append(("info", target, f"{WORKFLOW_GUARD}; record(s) with {key} {st.pc}: {found}"))
 
 
 # ---------------------------------------------------------------- carry-forward (V3.2)
@@ -604,9 +676,9 @@ def run_carry_forward(project: str, gate: str, dry_run: bool = False, allow_live
               f"run open-gate first. Nothing written.", file=out)
         return EXIT_REFUSED
     items, notes = carry_forward_items(st.records, pc, gate)
-    violations = entry_violations(role_entries(pc, st.pm) + item_entries(items), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    problems = unsigned(items)
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
     print(f"{cmd} {pc} {gate} (crams): {len(items)} carry-forward item(s) from "
           f"{SUPPORTED_OPEN[gate]['previous']} conditions", file=out)
@@ -663,12 +735,12 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
         for m in st.missing(prev):
             print(f"  missing: {m}", file=out)
         return EXIT_REFUSED
-    core = build_core_items(st.pm, lib, gate)
+    core = assign_signers(build_core_items(st.pm, lib, gate), st.pm, lib)
     carried, notes = carry_forward_items(st.records, pc, gate)
     items = core + carried
-    violations = entry_violations(role_entries(pc, st.pm) + item_entries(items), lib.settings)
-    if violations:
-        refuse(cmd, violations, out, nothing="Nothing written")
+    problems = unsigned(items)
+    if problems:
+        refuse_unsigned(cmd, problems, out)
         return EXIT_REFUSED
 
     print(f"{cmd} {pc} {gate} (crams): {len(core)} core items, {len(carried)} carry-forward item(s); {prev} "
@@ -803,9 +875,11 @@ def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
     writer = GuardedWriter(None, "seed")
     pt_wanted = {**to_payload(pt_fields, SELECT_FIELDS[PROJECT_TRACKER]), **risk_arrays(data["risks"])}
     ls_template = to_payload(data["lab_scale"], SELECT_FIELDS[LAB_SCALE])
+    ls_guarded = LAB_SCALE in WORKFLOW_GUARDED   # V4.1: no Lab Scale record is created while its workflow is unguarded
     try:  # before any API call
         writer.check("edit", PROJECT_TRACKER, pt_wanted)
-        writer.check("create", LAB_SCALE, ls_template)
+        if not ls_guarded:
+            writer.check("create", LAB_SCALE, ls_template)
     except WriteRefused as ex:
         print(f"{cmd} refused: {ex}. Nothing done.", file=out)
         return EXIT_REFUSED
@@ -856,6 +930,8 @@ def run_seed_fx(fixture: str, dry_run: bool = False, env: Optional[dict] = None,
         rows.append(("error", target, f"{len(lab)} Lab Scale records for {pc}; fix duplicates by hand"))
     elif lab:
         rows.append(("skipped", f"{target} {lab[0].get('submissionId', '')}", "already exists"))
+    elif ls_guarded:
+        rows.append(("info", target, f"not created ({WORKFLOW_GUARD_TEXT})"))
     elif dry_run:
         rows.append((create, target, f"{LS_LOOKUP}={sid} (fills {LS_KEY}={pc}), sg_enabled=Yes"))
     else:
