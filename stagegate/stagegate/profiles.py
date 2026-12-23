@@ -114,8 +114,7 @@ SEED_LS_CREATE = frozenset({"get_data_f_1", "sg_enabled"})
 ALLOWED = {
     ("engine", "create", CHECKLIST): CHECKLIST_FIELDS,
     ("engine", "edit", PROJECT_TRACKER): PT_WRITES,
-    ("engine", "edit", LAB_SCALE): LS_WRITES,
-    ("engine", "edit", PROJECT_QUERY): PQ_WRITES,
+    # V4.1: no ("engine", "edit", LAB_SCALE / PROJECT_QUERY) until their workflows are guarded (WORKFLOW_GUARDED)
     ("baseline", "create", CHECKLIST): CHECKLIST_FIELDS,
     ("baseline", "edit", PROJECT_TRACKER): BASELINE_PT_WRITES,
     ("seed", "edit", PROJECT_TRACKER): SEED_PT_WRITES,
@@ -127,6 +126,13 @@ NEVER_WRITE = frozenset({"end_applic_1", "task_for_r_1", "task_for_p", "current_
                          "finance_sent"})
 PT_NEVER_WRITE = frozenset({PT_SWITCH})         # Project Tracker sg_enabled
 NEVER_PREFIXES = ("send_to", "send_for")        # the people's Send to / Send for toggles
+# V4.1: Project Query and Lab Scale run their edit workflows on every save and act on the record's current values
+# (checked 22 Dec 2026 via the connector). Project Query's would email Harendra and Devendar, create RM-norms tasks,
+# duplicate Project Tracker records (create_sub_6 / create_sub_1) and a Product Database record (create_sub_8,
+# unconditional) on every edit; Lab Scale's (28 email steps) is unchecked. Until those workflows are guarded, no
+# command in any mode writes these fields in these apps (per app: Project Tracker's own fields of the same names,
+# e.g. sg_cleared_stage and checkpoint_status, are not affected).
+WORKFLOW_GUARDED = {LAB_SCALE: LS_WRITES, PROJECT_QUERY: PQ_WRITES}
 
 # Select fields per app: written as ["value"]. MULTI: multi-select (V2-16 comparison).
 SELECT_FIELDS = {
@@ -162,6 +168,9 @@ def write_problems(mode: str, op: str, app: str, fields) -> list:
     if allowed is None:
         return [f"{mode} may not {op} {label} records"]
     probs = []
+    guarded = sorted(fields & WORKFLOW_GUARDED.get(app, frozenset()))
+    if guarded:
+        probs.append(f"{label} field(s) {guarded} are never written: its workflow is not guarded yet")
     if not fields:
         probs.append(f"empty {op} on {label}")
     if fields - allowed:

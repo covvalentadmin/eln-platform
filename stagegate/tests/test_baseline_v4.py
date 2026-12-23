@@ -421,8 +421,8 @@ def test_inject_and_open_gate_refuse_baselined_gates(world):
                            (crams.run_open_gate, ("P2", "G2"), "G2")):
         code, out = tc.call(fn, fake, *args)
         assert code == EXIT_REFUSED and f"{gate} is baselined" in out
-    code, out = tc.call(crams.run_status, fake, "P2")        # G3: no template before V5
-    assert code == EXIT_REFUSED and "'G3 Pilot'" in out
+    code, out = tc.call(crams.run_status, fake, "P2")        # G3: no template before V5 (V4.1: info, exit 0)
+    assert code == EXIT_OK and "info         Project Tracker PT-P2  -- G3: baselined, no G3 items yet" in out
     assert len(fake.writes()) == n
 
 

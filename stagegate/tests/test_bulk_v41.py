@@ -272,3 +272,87 @@ def test_cli_all_dispatches(monkeypatch, capsys):
     monkeypatch.setattr(crams, "run_status_all", lambda **kw: seen.update(kw) or 0)
     assert cli_main(["status", "--profile", "crams", "--all", "--dry-run"]) == 0
     assert seen == {"dry_run": True} and "Clappia API calls this run: 0" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- V4.1: G3 and missing linked records are info
+def mixed(world):
+    """P01, P02 at G2 (17 items each), P03 at G3 (baselined, no items); no Lab Scale or Project Query records."""
+    fake = world(project("P01", "Lab Sample"), project("P02", "Lab Sample"), project("P03", "Pilot Batch"))
+    run(fake)
+    for pc in ("P01", "P02", "P03"):
+        enabled(fake, pc)
+    return fake
+
+
+def test_g3_without_g3_items_is_info_not_error(world):
+    fake = mixed(world)
+    n = len(fake.writes())
+    code, out = tc.call(crams.run_status, fake, "P03")
+    assert code == EXIT_OK and len(fake.writes()) == n
+    assert "info         Project Tracker PT-P03  -- G3: baselined, no G3 items yet; nothing written" in out
+    assert "error=0, info=1" in out
+
+
+def test_g3_not_baselined_says_so(world):
+    fake = mixed(world)
+    fake.rec(PROJECT_TRACKER, "PT-P03")["submissionFieldValues"]["sg_blockers"] = ["Approved: G2"]
+    code, out = tc.call(crams.run_status, fake, "P03")
+    assert code == EXIT_OK and "-- G3: no G3 items yet; nothing written" in out
+
+
+def test_g3_still_needs_sg_enabled(world):
+    fake = mixed(world)
+    fake.rec(PROJECT_TRACKER, "PT-P03")["submissionFieldValues"]["sg_enabled"] = ["No"]
+    code, out = tc.call(crams.run_status, fake, "P03")
+    assert code == 2 and "does not have sg_enabled = Yes" in out
+
+
+def test_lab_scale_and_project_query_are_read_never_written(world):
+    fake = mixed(world)
+    code, out = tc.call(crams.run_status, fake, "P01")          # no records: info, exit 0
+    assert code == EXIT_OK and fake.edits(LAB_SCALE) == fake.edits(PROJECT_QUERY) == []
+    assert "info         Lab Scale  -- not written (workflow guard); record(s) with project_fo P01: none" in out
+    assert "info         Project Query  -- not written (workflow guard); record(s) with project_co P01: none" in out
+    assert "error=0, info=2" in out
+
+
+def test_found_records_are_listed_and_still_not_written(world):
+    fake = mixed(world)
+    for sid in ("PQ-A", "PQ-B"):
+        fake.seed(PROJECT_QUERY, {"project_co": "P01", "current_st_2": "Lab Sample"}, sid)
+    fake.seed(LAB_SCALE, {"project_fo": "P01", "sg_enabled": "No"}, "LS-P01")
+    code, out = tc.call(crams.run_status, fake, "P01")
+    assert code == EXIT_OK and fake.edits(LAB_SCALE) == fake.edits(PROJECT_QUERY) == []
+    assert "record(s) with project_co P01: PQ-A, PQ-B" in out and "record(s) with project_fo P01: LS-P01" in out
+
+
+def table(out):
+    lines = out.split("\nproject   gate light ")[1].split("\n\n")[0].splitlines()[1:]
+    return {ln.split()[0]: ln for ln in lines}
+
+
+def test_status_all_dry_run_table_g3_and_missing_records_exit_0(world):
+    fake = mixed(world)
+    fake.seed(LAB_SCALE, {"project_fo": "P02", "sg_enabled": "Yes", "ownership_accepted": None}, "LS-P02")
+    n, w = len(fake.calls), len(fake.writes())
+    code, out = status_all(fake, dry_run=True)
+    assert code == EXIT_OK and len(fake.writes()) == w and len(fake.calls) - n == 4   # 4 reads, nothing else
+    t = table(out)
+    for pc in ("P01", "P02"):                     # P02 has a Lab Scale record: still not written
+        assert t[pc].split()[1:3] == ["G2", "Red"] and t[pc].count("would update (") == 1
+        assert t[pc].count("info: workflow guard") == 2 and t[pc].endswith("ok")
+    assert t["P03"].split()[1:3] == ["G3", "-"] and "info: no G3 items yet" in t["P03"] and t["P03"].endswith("ok")
+    assert "summary: ok=3, refused=0, error=0" in out
+
+
+def test_status_all_table_notes_refused_projects(world):
+    fake = mixed(world)
+    fake.rec(PROJECT_TRACKER, "PT-P02")["submissionFieldValues"]["sg_enabled"] = ["No"]
+    code, out = status_all(fake, dry_run=True)
+    assert code == EXIT_OK and "refused  Project Tracker PT-P02 (P02) does not have sg_enabled = Yes" in table(out)["P02"]
+
+
+def test_table_counts_fields_not_commas():
+    d = ("traffic_light=Red, open_critical=5, sg_blockers=G1: baselined 16 Dec | Critical: C0-1, GATE-1, L-1 | "
+         "Notes: C0-0, C0-2, checkpoint_status=No — open: C0-1, C0-2, last_engine_run=2026-12-22T13:02:26Z")
+    assert crams.app_cell([("would update", "Project Tracker DWI1", d)], "Project Tracker") == "would update (5 field(s))"

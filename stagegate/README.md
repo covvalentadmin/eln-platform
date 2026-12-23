@@ -48,8 +48,14 @@ write allowlists are in `stagegate/profiles.py`, the commands in `stagegate/cram
 |---|---|---|
 | Projects record | Project Tracker PRO634792 | sg_current_gate, traffic_light, open_critical, open_standard, unacked_notes, sg_blockers, checkpoint_status, sg_g1_ready, sg_g2_ready, sg_cleared_stage, last_engine_run |
 | Checklist items | Stage-Gate Checklist STA077565 | creates items (same fields and idempotency key as SG-TEST Gate Items) |
-| G1 hand-over + G2 checks | 3. Lab Scale Development VEN417614 | sg_enabled, checkpoint_status, sg_l8_ok |
-| Status category guard | 1. Project Query PRO348491 | sg_enabled, sg_cleared_stage |
+| G1 hand-over + G2 checks | 3. Lab Scale Development VEN417614 | read only (V4.1 workflow guard) |
+| Status category guard | 1. Project Query PRO348491 | read only (V4.1 workflow guard) |
+
+V4.1 workflow guard: Project Query and Lab Scale run their edit workflows on every save and act on the record's
+current values (Project Query: emails, RM-norms tasks, duplicate Project Tracker records and a Product Database
+record on every edit; Lab Scale: 28 email steps, unchecked). Until those workflows are guarded, no command writes
+their fields (`profiles.WORKFLOW_GUARDED`): `status` still reads both (Lab Scale ownership counts for G1) and shows
+"not written (workflow guard)" as info; `seed-fx` creates no Lab Scale record.
 
 ```
 python -m stagegate.cli seed-fx fixtures\FX-6.json --profile crams          # TEST ONLY, SG_TEST_CODES only
@@ -61,7 +67,7 @@ crams always takes `--project` (Clappia is the source of truth; no fixture). `--
 Guards: `SG_ENABLED=true`; the code must be in `data/sg_allowlist.txt` (`--allow-live` does not override it; refused
 before any API call; `seed-fx` uses `SG_TEST_CODES` instead, so test data never reaches a real project); the Project Tracker record must have sg_enabled = Yes; every item
 owner/approver is on `data/clappia_signers.txt` (V4.1; `seed-fx` keeps `pilot_allowlist`). Never creates or deletes Project Tracker / Lab Scale / Project Query records (seed-fx's one Lab
-Scale create excepted), never writes end_applic_1, Project Tracker sg_enabled, any Send to / Send for field,
+Scale create excepted, and blocked by the workflow guard), never writes end_applic_1, Project Tracker sg_enabled, any Send to / Send for field,
 task_for_r_1 / task_for_p, current_st_2 / current_st_3 or Checklist finance_sent.
 Kickoff risks come from the Project Tracker repeating section (`stagegate/risks.py`); the row's stage is the
 rule's `stage` in `data/flag_rules_g1.yaml`, unknown rules are skipped and reported.

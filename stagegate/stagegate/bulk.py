@@ -5,6 +5,10 @@ filter on the run's project codes (one EQ condition per code and key field), and
 commands already make (get_submissions(app, {key: code})) from memory. Writes still go to the real client.
 Read-back re-reads each written app once per try (reload), for all projects together.
 
+All four OR filters checked live through the Clappia connector on 22 Dec 2026: Project Tracker code_proj (17 codes,
+17 records), Checklist project_code (211 items in one 1000-record page), Lab Scale project_fo, Project Query
+project_co.
+
 Safety net: the client re-checks every server filter (ClappiaClient.get_submissions), and the commands still check
 the allow-list and sg_enabled themselves. More than OR_MAX codes: the app is read unfiltered instead (a filter that
 long buys nothing; the page count is then the app's size / PAGE_SIZE).
