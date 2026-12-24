@@ -56,7 +56,7 @@ function Sidebar({ active, onNav, user }) {
     { key: 'askai',       icon: '⚗', label: 'Ask AI',        sub: 'Chemistry agent' },
     { key: 'reports',  icon: '⬒', label: 'Reports',         sub: 'Analysis & meeting docs' },
     { key: 'meeting',  icon: '⏺', label: 'Meeting Copilot', sub: 'Voice to report' },
-    { key: 'review',   icon: '☑', label: 'Stage-gate review', sub: 'PDR & demo-batch log' },
+    { key: 'review',   icon: '☑', label: 'Stage-gate', sub: 'Review, checks, process data' },
   ];
   return (
     <div style={{ width: '210px', minHeight: '100vh', background: C.navy, display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
@@ -384,12 +384,12 @@ function ProjectExperimentsView({ project, user, onBack, onSelectExperiment }) {
           </div>
           {!showReview && <input value={filter} onChange={e => { setFilter(e.target.value); setPage(0); }} placeholder="Filter by exp no., title, author…" style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '8px 14px', color: C.blue, fontFamily: FONT, fontSize: '13px', width: '260px', outline: 'none', marginLeft: 'auto' }} />}
           <button onClick={() => setShowReview(v => !v)} style={{ background: showReview ? C.ice : C.navy, border: `1.5px solid ${showReview ? C.border : C.navy}`, color: showReview ? C.blue : C.white, borderRadius: '6px', padding: '7px 14px', fontFamily: FONT, fontSize: '12px', cursor: 'pointer', fontWeight: 600, marginLeft: showReview ? 'auto' : 0 }}>
-            {showReview ? '← Experiments' : 'Review log'}
+            {showReview ? '← Experiments' : 'Stage-gate'}
           </button>
         </div>
       </div>
 
-      {showReview ? <div style={{ flex: 1, overflowY: 'auto' }}><ReviewLogPanel projectCode={project.project_code} user={user} /></div>
+      {showReview ? <div style={{ flex: 1, overflowY: 'auto' }}><StageGateTabs projectCode={project.project_code} user={user} /></div>
        : loading ? <div style={{ padding: '24px 28px', color: C.textDim, fontFamily: FONT }}>Loading experiments…</div>
        : error ? <div style={{ padding: '24px 28px', color: C.danger, fontFamily: FONT }}>Error: {error}</div>
        : (
@@ -637,7 +637,7 @@ function ReviewLogPanel({ projectCode, user }) {
   );
 }
 
-// Sidebar "Stage-gate review": open the log by project code (O459E7 is not an ELN project).
+// Sidebar "Stage-gate": open the tabs by project code (O459E7 is not an ELN project).
 function ReviewView({ user }) {
   const [code, setCode]     = useState('');
   const [active, setActive] = useState('');
@@ -645,19 +645,437 @@ function ReviewView({ user }) {
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: C.white }}>
       <div style={{ padding: '24px 28px 16px', borderBottom: `2px solid ${C.ice}`, flexShrink: 0 }}>
-        <h2 style={{ color: C.navy, fontFamily: FONT, fontSize: '20px', fontWeight: 800, margin: 0 }}>Stage-gate review</h2>
-        <div style={{ color: C.textDim, fontFamily: FONT, fontSize: '12px', marginTop: '3px', marginBottom: '12px' }}>PDR queries and demo-batch observations per project (stage-gate items P-4 (PDR queries) and P-5 (demo batch))</div>
+        <h2 style={{ color: C.navy, fontFamily: FONT, fontSize: '20px', fontWeight: 800, margin: 0 }}>Stage-gate</h2>
+        <div style={{ color: C.textDim, fontFamily: FONT, fontSize: '12px', marginTop: '3px', marginBottom: '12px' }}>Review log (P-4, P-5), development check, norms check (P-3) and process data per project</div>
         <form onSubmit={e => { e.preventDefault(); if (valid) setActive(code); }} style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
           <input value={code} onChange={e => setCode(e.target.value.toUpperCase().trim())} placeholder="Project code, e.g. O459E7" maxLength={12}
             style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '8px 14px', color: C.blue, fontFamily: FONT, fontSize: '13px', width: '220px', outline: 'none' }} />
-          <button type="submit" disabled={!valid} style={{ ...reviewBtn(true), padding: '8px 16px', opacity: valid ? 1 : 0.4, cursor: valid ? 'pointer' : 'default' }}>Open log</button>
+          <button type="submit" disabled={!valid} style={{ ...reviewBtn(true), padding: '8px 16px', opacity: valid ? 1 : 0.4, cursor: valid ? 'pointer' : 'default' }}>Open</button>
           {code && !valid && <span style={{ color: C.textSub, fontFamily: FONT, fontSize: '12px' }}>4–12 capital letters or digits</span>}
         </form>
       </div>
       <div style={{ flex: 1, overflowY: 'auto' }}>
-        {active ? <ReviewLogPanel key={active} projectCode={active} user={user} />
-                : <div style={{ padding: '24px 28px', color: C.textSub, fontFamily: FONT, fontSize: '13px' }}>Enter a project code to open its review log.</div>}
+        {active ? <StageGateTabs key={active} projectCode={active} user={user} />
+                : <div style={{ padding: '24px 28px', color: C.textSub, fontFamily: FONT, fontSize: '13px' }}>Enter a project code to open its stage-gate pages.</div>}
       </div>
+    </div>
+  );
+}
+
+// ── Stage-gate checks (B8) ────────────────────────────────────────────────────
+// The dashboard writes only ELNAnalytics (routers/sgchecks.py); the stage-gate script writes Clappia (V7).
+const SG_TABS = [['review', 'Review log'], ['dev', 'Development check'], ['norms', 'Norms check'], ['process', 'Process data']];
+const sgCell = { padding: '7px 10px', color: C.blue, verticalAlign: 'top', fontSize: '12px' };
+const sgTh = { padding: '8px 10px', textAlign: 'left', color: C.white, fontSize: '10px', fontWeight: 700, letterSpacing: '0.5px', whiteSpace: 'nowrap' };
+const sgMissing = { background: '#fdecea', border: `1.5px solid ${C.danger}` };
+
+// apiFetch, but a refusal keeps the server's reason ("cannot finalise: 2 incomplete line(s)")
+async function sgFetch(path, opts = {}) {
+  const res = await fetch(`${API_BASE}${path}`, opts);
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try { const j = await res.json(); if (j?.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { /* not JSON */ }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+function numOrNull(v) {
+  const s = String(v ?? '').trim();
+  if (s === '') return null;
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function listOf(text) {
+  return String(text || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
+function fmt(v, digits = 4) {
+  if (v === null || v === undefined || v === '') return '—';
+  const n = Number(v);
+  return Number.isFinite(n) ? String(parseFloat(n.toFixed(digits))) : String(v);
+}
+
+function StageGateTabs({ projectCode, user }) {
+  const [tab, setTab] = useState('review');
+  return (
+    <div style={{ fontFamily: FONT }}>
+      <div style={{ display: 'flex', gap: '6px', padding: '14px 28px 0', borderBottom: `2px solid ${C.ice}` }}>
+        {SG_TABS.map(([key, label]) => (
+          <button key={key} onClick={() => setTab(key)} style={{ background: tab === key ? C.navy : C.white, color: tab === key ? C.white : C.blue, border: `1.5px solid ${tab === key ? C.navy : C.border}`, borderBottom: 'none', borderRadius: '6px 6px 0 0', padding: '7px 14px', fontFamily: FONT, fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>{label}</button>
+        ))}
+      </div>
+      {tab === 'review'  && <ReviewLogPanel projectCode={projectCode} user={user} />}
+      {tab === 'dev'     && <DevCheckPanel projectCode={projectCode} user={user} />}
+      {tab === 'norms'   && <NormsCheckPanel projectCode={projectCode} user={user} />}
+      {tab === 'process' && <ProcessDataPanel projectCode={projectCode} />}
+    </div>
+  );
+}
+
+const EMPTY_DEV_FORM = { product_name: '', cas_number: '', key_cas: '', reaction_terms: '', route_text: '' };
+
+function DevProjectList({ projects, extra }) {
+  if (!projects?.length) return <div style={{ color: C.textSub, fontSize: '12px' }}>No hits.</div>;
+  return (
+    <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '6px' }}>
+      <tbody>
+        {projects.map(p => (
+          <tr key={p.project_code} style={{ borderBottom: `1px solid ${C.ice}` }}>
+            <td style={{ ...sgCell, fontFamily: 'monospace', fontWeight: 700, width: '90px' }}>{p.project_code}</td>
+            <td style={sgCell}>{p.project_title || '—'}</td>
+            <td style={{ ...sgCell, color: C.textDim }}>{extra ? extra(p) : null}</td>
+            <td style={{ ...sgCell, color: C.textDim, fontFamily: 'monospace', fontSize: '11px' }}>{(p.experiments || []).join(', ')}{p.experiment_count > (p.experiments || []).length ? ` … (${p.experiment_count})` : ''}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function DevCheckPanel({ projectCode, user }) {
+  const [form, setForm]       = useState(EMPTY_DEV_FORM);
+  const [inEln, setInEln]     = useState(null);
+  const [result, setResult]   = useState(null);
+  const [checks, setChecks]   = useState(null);
+  const [note, setNote]       = useState('');
+  const [busy, setBusy]       = useState(false);
+  const [error, setError]     = useState(null);
+  const me = user?.userDetails || '';
+
+  const loadChecks = useCallback(() => {
+    sgFetch(`/api/sg/dev-check/${encodeURIComponent(projectCode)}`).then(setChecks).catch(e => setError(e.message));
+  }, [projectCode]);
+
+  useEffect(() => {
+    loadChecks();
+    sgFetch(`/api/sg/dev-check/prefill/${encodeURIComponent(projectCode)}`).then(p => {
+      setInEln(p.in_eln);
+      setForm(f => ({ ...f, product_name: f.product_name || p.product_name || '', cas_number: f.cas_number || p.cas_number || '', key_cas: f.key_cas || (p.key_cas || []).join(', ') }));
+    }).catch(e => setError(e.message));
+  }, [projectCode, loadChecks]);
+
+  const body = () => ({ project_code: projectCode, product_name: form.product_name, cas_number: form.cas_number,
+    key_cas: listOf(form.key_cas), reaction_terms: listOf(form.reaction_terms), route_text: form.route_text });
+  const act = async (what, call) => {
+    setBusy(true); setError(null);
+    try { return await call(); } catch (e) { setError(`${what} failed: ${e.message}`); return null; } finally { setBusy(false); }
+  };
+  const runCheck = () => act('Run check', async () => setResult(await sgFetch('/api/sg/dev-check/run', reviewJson('POST', body()))));
+  const save = () => act('Save', async () => { const c = await sgFetch('/api/sg/dev-check', reviewJson('POST', { ...body(), created_by: me })); setResult(c.evidence); loadChecks(); });
+  const confirm = (id, type) => act('Confirm', async () => { await sgFetch(`/api/sg/dev-check/${id}`, reviewJson('PATCH', { action: 'confirm', confirmed_type: type, confirmed_by: me, note })); setNote(''); loadChecks(); });
+  const reopen = (id) => act('Reopen', async () => { await sgFetch(`/api/sg/dev-check/${id}`, reviewJson('PATCH', { action: 'reopen' })); loadChecks(); });
+
+  const input = (key, label, width, area) => (
+    <div style={{ width }}>
+      <label style={reviewLabel}>{label}</label>
+      {area ? <textarea rows={2} value={form[key]} onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))} style={{ ...reviewInput, width: '100%', resize: 'vertical' }} />
+            : <input value={form[key]} onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))} style={{ ...reviewInput, width: '100%' }} />}
+    </div>
+  );
+  const latest = checks?.latest;
+  const ev = result;
+  const sem = ev?.same_reaction_type?.semantic;
+
+  return (
+    <div style={{ padding: '20px 28px' }}>
+      <div style={{ color: C.navy, fontSize: '16px', fontWeight: 800, marginBottom: '4px' }}>Development check — {projectCode}</div>
+      <div style={{ color: C.textDim, fontSize: '12px', marginBottom: '12px' }}>
+        Familiarization is suggested when the same product was made before; the R&amp;D lead confirms the type.
+        {inEln === false && ' This code has no ELN data: type the inputs.'}
+      </div>
+      {error && <div style={{ color: C.danger, fontSize: '12px', marginBottom: '10px' }}>{error}</div>}
+      <div style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '8px', padding: '14px', marginBottom: '16px', display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'flex-end' }}>
+        {input('product_name', 'Product name', '240px')}
+        {input('cas_number', 'Product CAS', '140px')}
+        {input('key_cas', 'Key starting-material CAS (comma separated)', '320px')}
+        {input('reaction_terms', 'Reaction terms (comma separated, e.g. nitration, Suzuki)', '360px')}
+        {input('route_text', 'Route (free text)', '100%', true)}
+        <button disabled={busy} onClick={runCheck} style={reviewBtn(true)}>Run check</button>
+        <button disabled={busy || !ev} onClick={save} style={reviewBtn(false)}>Save</button>
+      </div>
+
+      {ev && (
+        <div style={{ marginBottom: '18px' }}>
+          <div style={{ color: C.navy, fontSize: '14px', fontWeight: 800, marginBottom: '8px' }}>
+            Suggestion: {ev.suggestion} <span style={{ color: C.textDim, fontWeight: 600, fontSize: '12px' }}>· similar chemistry in {ev.similar_chemistry} project(s)</span>
+          </div>
+          <div style={{ color: C.navy, fontSize: '13px', fontWeight: 700, margin: '10px 0 4px' }}>1. Same product ({ev.same_product.count})</div>
+          {ev.same_product.note && <div style={{ color: C.textSub, fontSize: '12px' }}>{ev.same_product.note}</div>}
+          <DevProjectList projects={ev.same_product.projects} extra={p => (p.matched_by || []).join(', ')} />
+          <div style={{ color: C.navy, fontSize: '13px', fontWeight: 700, margin: '10px 0 4px' }}>2. Shared starting materials ({ev.shared_starting_materials.count})</div>
+          <DevProjectList projects={ev.shared_starting_materials.projects} extra={p => (p.cas_matched || []).join(', ')} />
+          {(ev.shared_starting_materials.common || []).map(c => (
+            <div key={c.cas_number} style={{ color: C.textSub, fontSize: '12px' }}>{c.cas_number}: common, not counted (used in {c.projects_using} of {c.total_projects} ELN projects, {c.share_pct}%)</div>
+          ))}
+          <div style={{ color: C.navy, fontSize: '13px', fontWeight: 700, margin: '10px 0 4px' }}>3a. Same reaction type: keywords</div>
+          {(ev.same_reaction_type.keywords || []).length === 0 && <div style={{ color: C.textSub, fontSize: '12px' }}>No reaction terms given.</div>}
+          {(ev.same_reaction_type.keywords || []).map(k => (
+            <div key={k.term}><div style={{ color: C.blue, fontSize: '12px', fontWeight: 600 }}>“{k.term}” ({k.count})</div><DevProjectList projects={k.projects} /></div>
+          ))}
+          <div style={{ color: C.navy, fontSize: '13px', fontWeight: 700, margin: '10px 0 4px' }}>3b. Same reaction type: AI Search ({sem?.strong_count || 0} strong)</div>
+          {sem?.error && <div style={{ color: C.danger, fontSize: '12px' }}>{sem.error}</div>}
+          {sem?.note && <div style={{ color: C.textSub, fontSize: '12px' }}>{sem.note}</div>}
+          {(sem?.hits || []).map((h, i) => (
+            <div key={i} style={{ fontSize: '12px', color: h.strong ? C.navy : C.textDim, fontWeight: h.strong ? 700 : 400 }}>
+              {h.project_code} · <span style={{ fontFamily: 'monospace' }}>{h.exp_number_full}</span> · score {fmt(h.reranker_score, 2)}{h.strong ? ' (strong)' : ''} — {h.title || ''}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div style={{ color: C.navy, fontSize: '14px', fontWeight: 800, margin: '14px 0 8px' }}>Saved checks</div>
+      {!latest ? <div style={{ color: C.textSub, fontSize: '12px' }}>No saved check yet.</div> : (
+        <div style={{ border: `1.5px solid ${C.border}`, borderRadius: '8px', padding: '12px', marginBottom: '12px' }}>
+          <div style={{ fontSize: '13px', color: C.blue }}>
+            #{latest.check_id} · suggestion <b>{latest.suggestion}</b> · saved by {latest.created_by} {latest.created_at?.slice(0, 10)}
+          </div>
+          {latest.confirmed_type ? (
+            <div style={{ marginTop: '8px', fontSize: '13px', color: C.navy }}>
+              Confirmed as <b>{latest.confirmed_type}</b> by {latest.confirmed_by} {latest.confirmed_at?.slice(0, 10)}{latest.note ? ` — ${latest.note}` : ''}
+              <button disabled={busy} onClick={() => reopen(latest.check_id)} style={{ ...reviewBtn(false), marginLeft: '12px' }}>Reopen</button>
+            </div>
+          ) : (
+            <div style={{ marginTop: '8px', display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <input value={note} onChange={e => setNote(e.target.value)} placeholder="Note (optional)" style={{ ...reviewInput, width: '320px' }} />
+              <button disabled={busy} onClick={() => confirm(latest.check_id, 'Development')} style={reviewBtn(true)}>Confirm as Development</button>
+              <button disabled={busy} onClick={() => confirm(latest.check_id, 'Familiarization')} style={reviewBtn(true)}>Confirm as Familiarization</button>
+            </div>
+          )}
+        </div>
+      )}
+      {(checks?.history || []).map(h => (
+        <div key={h.check_id} style={{ fontSize: '12px', color: C.textDim, marginBottom: '3px' }}>
+          #{h.check_id} · {h.created_at?.slice(0, 10)} · suggestion {h.suggestion}{h.confirmed_type ? ` · confirmed ${h.confirmed_type} by ${h.confirmed_by}` : ' · not confirmed'}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const EMPTY_NORMS_LINE = { rm_name: '', cas_number: '', final_norm_kg_per_kg: '', eln_mass_mg: '', eln_volume_ml: '', density_g_per_ml: '', actual_kg: '', actual_kg_source: null };
+
+// the inputs a line still needs (the server decides; this only highlights cells before a save)
+function normsLineMissing(l, productKg) {
+  const m = [];
+  const typed = l.actual_kg_source === 'typed' && numOrNull(l.actual_kg) !== null;
+  if (!typed && numOrNull(l.eln_mass_mg) === null && !(numOrNull(l.eln_volume_ml) !== null && numOrNull(l.density_g_per_ml) !== null)) {
+    m.push(numOrNull(l.eln_volume_ml) !== null ? 'density' : 'actual');
+  }
+  if (!numOrNull(l.final_norm_kg_per_kg)) m.push('norm');
+  if (!numOrNull(productKg)) m.push('product');
+  return m;
+}
+
+function NormsCheckPanel({ projectCode, user }) {
+  const [experiments, setExperiments] = useState([]);
+  const [selected, setSelected]       = useState([]);
+  const [check, setCheck]             = useState(null);       // the saved check (server figures)
+  const [history, setHistory]         = useState([]);
+  const [lines, setLines]             = useState([]);
+  const [productKg, setProductKg]     = useState('');
+  const [productSrc, setProductSrc]   = useState(null);
+  const [tolerance, setTolerance]     = useState('10');
+  const [otherUnits, setOtherUnits]   = useState([]);
+  const [dirty, setDirty]             = useState(false);
+  const [busy, setBusy]               = useState(false);
+  const [error, setError]             = useState(null);
+  const me = user?.userDetails || '';
+
+  const fromCheck = useCallback((c) => {
+    setCheck(c);
+    if (!c) return;
+    setSelected(c.experiment_ids || []);
+    setProductKg(c.product_kg ?? ''); setProductSrc(c.product_kg_source); setTolerance(String(c.tolerance_pct ?? 10));
+    setLines((c.lines || []).map(l => ({ ...EMPTY_NORMS_LINE, ...Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v ?? ''])), actual_kg_source: l.actual_kg_source })));
+    setDirty(false);
+  }, []);
+  const load = useCallback(() => {
+    sgFetch(`/api/sg/norms/${encodeURIComponent(projectCode)}`).then(d => { fromCheck(d.latest); setHistory(d.history || []); }).catch(e => setError(e.message));
+  }, [projectCode, fromCheck]);
+  useEffect(() => {
+    load();
+    apiFetch(`/api/experiments?project_code=${encodeURIComponent(projectCode)}&limit=500`).then(setExperiments).catch(() => setExperiments([]));
+  }, [projectCode, load]);
+
+  const act = async (what, call) => {
+    setBusy(true); setError(null);
+    try { await call(); } catch (e) { setError(`${what} failed: ${e.message}`); } finally { setBusy(false); }
+  };
+  const loadFromEln = () => act('Load from ELN', async () => {
+    const d = await sgFetch(`/api/sg/norms/candidates/${encodeURIComponent(projectCode)}?experiments=${selected.join(',')}`);
+    setLines(d.materials.filter(m => m.eln_mass_mg !== null || m.eln_volume_ml !== null || m.other_units).map(m => ({
+      ...EMPTY_NORMS_LINE, rm_name: m.rm_name || '', cas_number: m.cas_number || '',
+      eln_mass_mg: m.eln_mass_mg ?? '', eln_volume_ml: m.eln_volume_ml ?? '' })));
+    setOtherUnits(d.materials.filter(m => m.other_units).map(m => `${m.rm_name || m.cas_number}: ${Object.entries(m.other_units).map(([u, v]) => `${v} (${u})`).join(', ')}`));
+    setProductKg(d.product_kg ?? ''); setProductSrc(d.product_kg !== null ? 'ELN' : null);
+    setDirty(true);
+  });
+  const payload = () => ({
+    experiment_ids: selected, tolerance_pct: numOrNull(tolerance) ?? 10, product_kg: numOrNull(productKg), product_kg_source: numOrNull(productKg) === null ? null : (productSrc || 'typed'),
+    lines: lines.map(l => ({ rm_name: l.rm_name, cas_number: l.cas_number, final_norm_kg_per_kg: numOrNull(l.final_norm_kg_per_kg),
+      eln_mass_mg: numOrNull(l.eln_mass_mg), eln_volume_ml: numOrNull(l.eln_volume_ml), density_g_per_ml: numOrNull(l.density_g_per_ml),
+      actual_kg: l.actual_kg_source === 'typed' ? numOrNull(l.actual_kg) : null, actual_kg_source: l.actual_kg_source === 'typed' ? 'typed' : null })),
+  });
+  const saveDraft = () => act('Save draft', async () => {
+    const c = check && check.status === 'Draft'
+      ? await sgFetch(`/api/sg/norms/${check.check_id}`, reviewJson('PUT', payload()))
+      : await sgFetch('/api/sg/norms', reviewJson('POST', { ...payload(), project_code: projectCode, created_by: me }));
+    fromCheck(c); load();
+  });
+  const finalise = () => act('Finalise', async () => { fromCheck(await sgFetch(`/api/sg/norms/${check.check_id}`, reviewJson('PATCH', { action: 'finalise', finalised_by: me }))); load(); });
+  const reopen = () => act('Reopen', async () => { fromCheck(await sgFetch(`/api/sg/norms/${check.check_id}`, reviewJson('PATCH', { action: 'reopen' }))); load(); });
+  const newCheck = () => { setCheck(null); setLines([]); setProductKg(''); setProductSrc(null); setOtherUnits([]); setDirty(false); };
+
+  const edit = (i, key, v) => {
+    setLines(ls => ls.map((l, j) => j !== i ? l : (key === 'actual_kg' ? { ...l, actual_kg: v, actual_kg_source: String(v).trim() === '' ? null : 'typed' } : { ...l, [key]: v })));
+    setDirty(true);
+  };
+  const final = check?.status === 'Final';
+  const server = (i) => (!dirty && check?.lines?.[i]) || null;
+  const toggle = (id) => { setSelected(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]); setDirty(true); };
+  const cellInput = (i, key, width, bad) => (
+    <input disabled={final} value={lines[i][key] ?? ''} onChange={e => edit(i, key, e.target.value)} style={{ ...reviewInput, width, padding: '4px 6px', fontSize: '12px', ...(bad ? sgMissing : {}) }} />
+  );
+
+  return (
+    <div style={{ padding: '20px 28px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '6px' }}>
+        <div style={{ color: C.navy, fontSize: '16px', fontWeight: 800 }}>Norms check — {projectCode}</div>
+        {check && <span style={{ background: final ? C.navy : C.cyan, color: final ? C.white : C.navy, borderRadius: '10px', padding: '2px 10px', fontSize: '11px', fontWeight: 700 }}>
+          #{check.check_id} {check.status}{check.result ? ` · ${check.result}` : ''}</span>}
+        {check && <button onClick={newCheck} disabled={busy} style={{ ...reviewBtn(false), marginLeft: 'auto' }}>New check</button>}
+      </div>
+      <div style={{ color: C.textDim, fontSize: '12px', marginBottom: '12px' }}>
+        Pick the final-condition experiments, load RM quantities from ELN, type the final norms and anything missing. Every value stays editable until the check is finalised. Within ±{tolerance}% passes.
+      </div>
+      {error && <div style={{ color: C.danger, fontSize: '12px', marginBottom: '10px' }}>{error}</div>}
+
+      <div style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '8px', padding: '12px', marginBottom: '14px' }}>
+        <div style={{ ...reviewLabel, marginBottom: '6px' }}>Experiments ({selected.length} chosen)</div>
+        {experiments.length === 0 ? <div style={{ color: C.textSub, fontSize: '12px' }}>No ELN experiments for this code: add lines by hand.</div> : (
+          <div style={{ maxHeight: '150px', overflowY: 'auto', display: 'flex', flexWrap: 'wrap', gap: '4px 14px' }}>
+            {experiments.map(e => (
+              <label key={e.experiment_id} style={{ fontSize: '12px', color: C.blue, display: 'flex', gap: '4px', alignItems: 'center', fontFamily: 'monospace' }}>
+                <input type="checkbox" disabled={final} checked={selected.includes(e.experiment_id)} onChange={() => toggle(e.experiment_id)} />{e.exp_number_full}
+              </label>
+            ))}
+          </div>
+        )}
+        <button disabled={busy || final || selected.length === 0} onClick={loadFromEln} style={{ ...reviewBtn(true), marginTop: '8px' }}>Load from ELN</button>
+      </div>
+
+      <div style={{ display: 'flex', gap: '14px', alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: '10px' }}>
+        <div>
+          <label style={reviewLabel}>Product kg {productSrc ? `(${productSrc})` : ''}</label>
+          <input disabled={final} value={productKg} onChange={e => { setProductKg(e.target.value); setProductSrc('typed'); setDirty(true); }} style={{ ...reviewInput, width: '120px', ...(!numOrNull(productKg) ? sgMissing : {}) }} />
+        </div>
+        <div>
+          <label style={reviewLabel}>Tolerance ±%</label>
+          <input disabled={final} value={tolerance} onChange={e => { setTolerance(e.target.value); setDirty(true); }} style={{ ...reviewInput, width: '70px' }} />
+        </div>
+        <button disabled={busy || final} onClick={() => { setLines(ls => [...ls, { ...EMPTY_NORMS_LINE }]); setDirty(true); }} style={reviewBtn(false)}>+ Add line</button>
+        <button disabled={busy || final} onClick={saveDraft} style={reviewBtn(true)}>Save draft</button>
+        <button disabled={busy || final || !check || dirty} title={dirty ? 'Save the draft first' : ''} onClick={finalise} style={reviewBtn(true)}>Finalise</button>
+        <button disabled={busy || !final} onClick={reopen} style={reviewBtn(false)}>Reopen</button>
+        {dirty && <span style={{ color: C.textSub, fontSize: '12px' }}>Unsaved changes: Save draft to recompute.</span>}
+      </div>
+      {otherUnits.length > 0 && <div style={{ color: C.textSub, fontSize: '12px', marginBottom: '8px' }}>Other ELN units (type actual kg): {otherUnits.join('; ')}</div>}
+
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ background: C.navy }}>
+              {['RM', 'CAS', 'FINAL NORM KG/KG', 'ELN MASS (MG)'].map(h => <th key={h} style={sgTh}>{h}</th>)}
+              <th style={sgTh} title="ELN stores µL; shown ÷1000">ELN VOLUME (ML)</th>
+              {['DENSITY G/ML', 'ACTUAL KG', 'ACTUAL KG/KG', 'DEVIATION %', `WITHIN ±${tolerance}%`, ''].map(h => <th key={h} style={sgTh}>{h}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {lines.length === 0 && <tr><td colSpan={11} style={{ ...sgCell, color: C.textSub }}>No lines yet.</td></tr>}
+            {lines.map((l, i) => {
+              const miss = normsLineMissing(l, productKg);
+              const s = server(i);
+              const typed = l.actual_kg_source === 'typed';
+              return (
+                <tr key={i} style={{ borderBottom: `1px solid ${C.ice}`, background: i % 2 === 0 ? C.white : C.ice }}>
+                  <td style={sgCell}>{cellInput(i, 'rm_name', '170px', !l.rm_name && !l.cas_number)}</td>
+                  <td style={sgCell}>{cellInput(i, 'cas_number', '95px')}</td>
+                  <td style={sgCell}>{cellInput(i, 'final_norm_kg_per_kg', '80px', miss.includes('norm'))}</td>
+                  <td style={sgCell}>{cellInput(i, 'eln_mass_mg', '95px', miss.includes('actual'))}</td>
+                  <td style={sgCell} title="ELN stores µL; shown ÷1000">{cellInput(i, 'eln_volume_ml', '80px', miss.includes('actual'))}</td>
+                  <td style={sgCell}>{cellInput(i, 'density_g_per_ml', '65px', miss.includes('density'))}</td>
+                  <td style={sgCell}>
+                    {cellInput(i, 'actual_kg', '85px', miss.includes('actual'))}
+                    <div style={{ color: C.textSub, fontSize: '10px', marginTop: '2px' }}>{typed ? 'typed' : s?.actual_kg != null ? `ELN: ${fmt(s.actual_kg, 6)}` : 'from ELN on save'}</div>
+                  </td>
+                  <td style={sgCell}>{fmt(s?.actual_kg_per_kg, 6)}</td>
+                  <td style={sgCell}>{s?.deviation_pct != null ? `${s.deviation_pct > 0 ? '+' : ''}${fmt(s.deviation_pct, 2)}` : '—'}</td>
+                  <td style={{ ...sgCell, fontWeight: 700, color: s?.within_tolerance === false ? C.danger : C.navy }}>
+                    {s ? (s.incomplete ? 'incomplete' : s.within_tolerance ? 'Yes' : 'No') : miss.length ? 'incomplete' : '—'}
+                  </td>
+                  <td style={sgCell}>{!final && <button onClick={() => { setLines(ls => ls.filter((_, j) => j !== i)); setDirty(true); }} style={reviewBtn(false)} title="Delete line">✕</button>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {check?.result && <div style={{ marginTop: '12px', fontSize: '14px', fontWeight: 800, color: check.result === 'Pass' ? C.navy : C.danger }}>Result: {check.result} — finalised by {check.finalised_by} {check.finalised_at?.slice(0, 10)}</div>}
+      {history.length > 0 && <div style={{ marginTop: '14px' }}>
+        {history.map(h => <div key={h.check_id} style={{ fontSize: '12px', color: C.textDim }}>#{h.check_id} · {h.created_at?.slice(0, 10)} · {h.status}{h.result ? ` · ${h.result}` : ''}</div>)}
+      </div>}
+    </div>
+  );
+}
+
+function ProcessDataPanel({ projectCode }) {
+  const [data, setData]   = useState(null);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    sgFetch(`/api/sg/process-data/${encodeURIComponent(projectCode)}`).then(setData).catch(e => setError(e.message));
+  }, [projectCode]);
+  if (error) return <div style={{ padding: '20px 28px', color: C.danger }}>Error: {error}</div>;
+  if (!data) return <div style={{ padding: '20px 28px', color: C.textDim }}>Loading process data…</div>;
+  const c = data.completeness;
+  const n = c.experiments;
+  return (
+    <div style={{ padding: '20px 28px' }}>
+      <div style={{ color: C.navy, fontSize: '16px', fontWeight: 800, marginBottom: '6px' }}>Process data — {projectCode}</div>
+      <div style={{ color: C.blue, fontSize: '13px', fontWeight: 600, marginBottom: '12px' }}>
+        Dry weight in {c.with_dry_weight} of {n} experiments · yield in {c.with_yield} of {n} · purity in {c.with_purity} of {n} · procedure steps in {c.with_procedure_steps} of {n}
+        {c.truncated && <span style={{ color: C.textSub, fontWeight: 400 }}> (newest {n} of {c.total_experiments})</span>}
+      </div>
+      {n === 0 ? <div style={{ color: C.textSub, fontSize: '12px' }}>No ELN experiments for this code.</div> : (
+        <div style={{ overflowX: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead>
+              <tr style={{ background: C.navy }}>
+                {['EXPERIMENT', 'DATE', 'STATUS', 'PRODUCT', 'DRY WT (G)', 'CRUDE %', 'PURIFIED %', 'PURITY %', 'E-FACTOR', 'ATOM ECON.', 'STEPS', 'MAX °C'].map(h => <th key={h} style={sgTh}>{h}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {data.experiments.map((e, i) => (
+                <tr key={e.experiment_id} style={{ borderBottom: `1px solid ${C.ice}`, background: i % 2 === 0 ? C.white : C.ice }}>
+                  <td style={{ ...sgCell, fontFamily: 'monospace', fontWeight: 700 }}>{e.exp_number_full}</td>
+                  <td style={{ ...sgCell, whiteSpace: 'nowrap' }}>{e.date ? String(e.date).slice(0, 10) : '—'}</td>
+                  <td style={sgCell}>{e.status === 2 ? 'DONE' : e.status === 1 ? 'ACTIVE' : e.status ?? '—'}</td>
+                  <td style={sgCell}>{e.product_name || '—'}</td>
+                  <td style={sgCell}>{e.dry_wt_mg != null ? fmt(e.dry_wt_mg / 1000, 3) : '—'}</td>
+                  <td style={sgCell}>{fmt(e.crude_yield, 2)}</td>
+                  <td style={sgCell}>{fmt(e.purified_yield, 2)}</td>
+                  <td style={sgCell}>{fmt(e.purity, 2)}</td>
+                  <td style={sgCell}>{fmt(e.e_factor, 2)}</td>
+                  <td style={sgCell}>{fmt(e.atom_economy, 2)}</td>
+                  <td style={sgCell}>{e.procedure_steps || '—'}</td>
+                  <td style={sgCell}>{fmt(e.max_temperature, 1)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
