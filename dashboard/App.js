@@ -56,6 +56,7 @@ function Sidebar({ active, onNav, user }) {
     { key: 'askai',       icon: '⚗', label: 'Ask AI',        sub: 'Chemistry agent' },
     { key: 'reports',  icon: '⬒', label: 'Reports',         sub: 'Analysis & meeting docs' },
     { key: 'meeting',  icon: '⏺', label: 'Meeting Copilot', sub: 'Voice to report' },
+    { key: 'review',   icon: '☑', label: 'Stage-gate review', sub: 'PDR & demo-batch log' },
   ];
   return (
     <div style={{ width: '210px', minHeight: '100vh', background: C.navy, display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
@@ -350,12 +351,13 @@ function ProjectsView({ onSelectProject }) {
 }
 
 // ── Project experiments view ──────────────────────────────────────────────────
-function ProjectExperimentsView({ project, onBack, onSelectExperiment }) {
+function ProjectExperimentsView({ project, user, onBack, onSelectExperiment }) {
   const [data, setData]       = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState(null);
   const [filter, setFilter]   = useState('');
   const [page, setPage]       = useState(0);
+  const [showReview, setShowReview] = useState(false);
   const PAGE_SIZE = 50;
 
   useEffect(() => {
@@ -380,11 +382,15 @@ function ProjectExperimentsView({ project, onBack, onSelectExperiment }) {
               {experiments.length} experiments · click any row for detail
             </div>
           </div>
-          <input value={filter} onChange={e => { setFilter(e.target.value); setPage(0); }} placeholder="Filter by exp no., title, author…" style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '8px 14px', color: C.blue, fontFamily: FONT, fontSize: '13px', width: '260px', outline: 'none', marginLeft: 'auto' }} />
+          {!showReview && <input value={filter} onChange={e => { setFilter(e.target.value); setPage(0); }} placeholder="Filter by exp no., title, author…" style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '8px 14px', color: C.blue, fontFamily: FONT, fontSize: '13px', width: '260px', outline: 'none', marginLeft: 'auto' }} />}
+          <button onClick={() => setShowReview(v => !v)} style={{ background: showReview ? C.ice : C.navy, border: `1.5px solid ${showReview ? C.border : C.navy}`, color: showReview ? C.blue : C.white, borderRadius: '6px', padding: '7px 14px', fontFamily: FONT, fontSize: '12px', cursor: 'pointer', fontWeight: 600, marginLeft: showReview ? 'auto' : 0 }}>
+            {showReview ? '← Experiments' : 'Review log'}
+          </button>
         </div>
       </div>
 
-      {loading ? <div style={{ padding: '24px 28px', color: C.textDim, fontFamily: FONT }}>Loading experiments…</div>
+      {showReview ? <div style={{ flex: 1, overflowY: 'auto' }}><ReviewLogPanel projectCode={project.project_code} user={user} /></div>
+       : loading ? <div style={{ padding: '24px 28px', color: C.textDim, fontFamily: FONT }}>Loading experiments…</div>
        : error ? <div style={{ padding: '24px 28px', color: C.danger, fontFamily: FONT }}>Error: {error}</div>
        : (
         <>
@@ -428,6 +434,230 @@ function ProjectExperimentsView({ project, onBack, onSelectExperiment }) {
           )}
         </>
       )}
+    </div>
+  );
+}
+
+// ── Stage-gate review log (B7) ────────────────────────────────────────────────
+// PDR queries and demo-batch observations; R&D responds, the raiser closes. The open/closed counts
+// feed stage-gate item P-3 (read by the stage-gate script via /api/review/summary).
+const REVIEW_CODE_RE = /^[A-Z0-9]{4,12}$/;
+const EMPTY_REVIEW_FORM = { source: 'PDR', pdr_revision: '', step_no: '', step_text: '', entry: '', deviation: false, comments: '', next_step: '' };
+const EMPTY_RESPOND_FORM = { rd_response: '', change_made: '', rd_change_needed: false };
+const reviewInput = { background: C.white, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '7px 10px', color: C.blue, fontFamily: FONT, fontSize: '13px', outline: 'none', boxSizing: 'border-box' };
+const reviewLabel = { color: C.textDim, fontFamily: FONT, fontSize: '11px', fontWeight: 600, display: 'block', marginBottom: '3px' };
+const reviewBtn = (primary) => ({ background: primary ? C.navy : C.ice, border: `1.5px solid ${primary ? C.navy : C.border}`, color: primary ? C.white : C.blue, borderRadius: '6px', padding: '5px 12px', fontFamily: FONT, fontSize: '12px', fontWeight: 600, cursor: 'pointer' });
+
+function reviewJson(method, body) {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+}
+
+function intOrNull(v) {
+  const s = String(v ?? '').trim();
+  return s === '' ? null : parseInt(s, 10);
+}
+
+function ReviewLogPanel({ projectCode, user }) {
+  const [data, setData]           = useState(null);
+  const [loading, setLoading]     = useState(true);
+  const [error, setError]         = useState(null);
+  const [actionError, setActionError] = useState(null);
+  const [busy, setBusy]           = useState(false);
+  const [showForm, setShowForm]   = useState(false);
+  const [form, setForm]           = useState(EMPTY_REVIEW_FORM);
+  const [respondId, setRespondId] = useState(null);
+  const [respondForm, setRespondForm] = useState(EMPTY_RESPOND_FORM);
+  const me = user?.userDetails || '';
+
+  const load = useCallback(() => {
+    setLoading(true);
+    apiFetch(`/api/review/${encodeURIComponent(projectCode)}`)
+      .then(d => { setData(d); setError(null); })
+      .catch(e => setError(e.message))
+      .finally(() => setLoading(false));
+  }, [projectCode]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const run = async (what, call) => {
+    setBusy(true); setActionError(null);
+    try { await call(); load(); return true; }
+    catch (e) { setActionError(`${what} failed (${e.message})`); return false; }
+    finally { setBusy(false); }
+  };
+
+  const addEntry = async () => {
+    if (!form.entry.trim()) { setActionError('Entry is required.'); return; }
+    const ok = await run('Add entry', () => apiFetch('/api/review', reviewJson('POST', {
+      project_code: projectCode, source: form.source,
+      pdr_revision: intOrNull(form.pdr_revision), step_no: intOrNull(form.step_no),
+      step_text: form.step_text, entry: form.entry, deviation: form.deviation,
+      comments: form.comments, next_step: form.next_step, raised_by: me,
+    })));
+    if (ok) { setForm(f => ({ ...EMPTY_REVIEW_FORM, source: f.source, pdr_revision: f.pdr_revision })); setShowForm(false); }
+  };
+
+  const openRespond = (e) => {
+    setRespondId(e.review_id);
+    setRespondForm({ rd_response: e.rd_response || '', change_made: e.change_made || '', rd_change_needed: !!e.rd_change_needed });
+  };
+
+  const submitRespond = async (id) => {
+    if (!respondForm.rd_response.trim()) { setActionError('R&D response is required.'); return; }
+    const ok = await run('Respond', () => apiFetch(`/api/review/${id}`, reviewJson('PATCH', { action: 'respond', ...respondForm, answered_by: me })));
+    if (ok) setRespondId(null);
+  };
+
+  const closeEntry  = (id) => run('Close', () => apiFetch(`/api/review/${id}`, reviewJson('PATCH', { action: 'close', closed_by: me })));
+  const reopenEntry = (id) => run('Reopen', () => apiFetch(`/api/review/${id}`, reviewJson('PATCH', { action: 'reopen' })));
+
+  const entries = data?.entries || [];
+  const counts  = data?.counts || { open: 0, closed: 0, rd_change_open: 0 };
+  const groups  = [['PDR queries', 'PDR'], ['Demo batch', 'Demo batch']];
+  const field   = (key, label, width, type = 'text') => (
+    <div style={{ width }}>
+      <label style={reviewLabel}>{label}</label>
+      <input type={type} value={form[key]} onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))} style={{ ...reviewInput, width: '100%' }} />
+    </div>
+  );
+  const cell = { padding: '9px 12px', color: C.blue, verticalAlign: 'top', whiteSpace: 'pre-wrap', wordBreak: 'break-word' };
+
+  return (
+    <div style={{ padding: '20px 28px', fontFamily: FONT }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', marginBottom: '14px' }}>
+        <div style={{ color: C.navy, fontSize: '16px', fontWeight: 800 }}>Review log — {projectCode}</div>
+        <div style={{ color: C.blue, fontSize: '13px', fontWeight: 600 }}>
+          Open {counts.open} · Closed {counts.closed} · R&amp;D change open {counts.rd_change_open}
+        </div>
+        <button onClick={() => setShowForm(v => !v)} style={{ ...reviewBtn(!showForm), marginLeft: 'auto' }}>{showForm ? 'Cancel' : '+ Add entry'}</button>
+      </div>
+
+      {actionError && <div style={{ color: C.danger, fontSize: '12px', marginBottom: '10px' }}>{actionError}</div>}
+
+      {showForm && (
+        <div style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '8px', padding: '14px', marginBottom: '18px', display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'flex-end' }}>
+          <div style={{ width: '140px' }}>
+            <label style={reviewLabel}>Source</label>
+            <select value={form.source} onChange={e => setForm(f => ({ ...f, source: e.target.value }))} style={{ ...reviewInput, width: '100%' }}>
+              <option value="PDR">PDR</option>
+              <option value="Demo batch">Demo batch</option>
+            </select>
+          </div>
+          {field('pdr_revision', 'PDR revision', '100px', 'number')}
+          {field('step_no', 'Step no', '80px', 'number')}
+          {field('step_text', 'Step text', '320px')}
+          <div style={{ width: '100%' }}>
+            <label style={reviewLabel}>{form.source === 'PDR' ? 'Query' : 'Observation'} (required)</label>
+            <textarea value={form.entry} onChange={e => setForm(f => ({ ...f, entry: e.target.value }))} rows={3} style={{ ...reviewInput, width: '100%', resize: 'vertical' }} />
+          </div>
+          <label style={{ ...reviewLabel, display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+            <input type="checkbox" checked={form.deviation} onChange={e => setForm(f => ({ ...f, deviation: e.target.checked }))} /> Deviation
+          </label>
+          {field('comments', 'Comments', '300px')}
+          {field('next_step', 'Next step', '300px')}
+          <button disabled={busy} onClick={addEntry} style={reviewBtn(true)}>Save entry</button>
+        </div>
+      )}
+
+      {loading && !data ? <div style={{ color: C.textDim }}>Loading review log…</div>
+       : error ? <div style={{ color: C.danger }}>Error: {error}</div>
+       : groups.map(([title, source]) => {
+          const rows = entries.filter(e => e.source === source);
+          return (
+            <div key={source} style={{ marginBottom: '22px' }}>
+              <div style={{ color: C.navy, fontSize: '13px', fontWeight: 700, margin: '6px 0 8px' }}>{title} ({rows.length})</div>
+              {rows.length === 0 ? <div style={{ color: C.textSub, fontSize: '12px' }}>No entries yet.</div> : (
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                  <thead>
+                    <tr style={{ background: C.navy }}>
+                      {['STEP', 'STEP TEXT', 'ENTRY', 'DEVIATION', 'NEXT STEP', 'R&D CHANGE', 'R&D RESPONSE', 'STATUS', ''].map(h => (
+                        <th key={h} style={{ padding: '8px 12px', textAlign: 'left', color: C.white, fontSize: '10px', fontWeight: 700, letterSpacing: '0.5px' }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((e, i) => (
+                      <React.Fragment key={e.review_id}>
+                        <tr style={{ borderBottom: `1px solid ${C.ice}`, background: i % 2 === 0 ? C.white : C.ice }}>
+                          <td style={{ ...cell, fontFamily: 'monospace', fontWeight: 700 }}>{e.step_no ?? '—'}{e.pdr_revision != null && <div style={{ color: C.textSub, fontWeight: 400 }}>rev {e.pdr_revision}</div>}</td>
+                          <td style={{ ...cell, maxWidth: '180px' }}>{e.step_text || '—'}</td>
+                          <td style={{ ...cell, maxWidth: '260px' }}>{e.entry}{e.comments && <div style={{ color: C.textSub, marginTop: '4px' }}>{e.comments}</div>}</td>
+                          <td style={cell}>{e.deviation ? 'Yes' : 'No'}</td>
+                          <td style={{ ...cell, maxWidth: '180px' }}>{e.next_step || '—'}</td>
+                          <td style={cell}>{e.rd_change_needed ? 'Yes' : 'No'}</td>
+                          <td style={{ ...cell, maxWidth: '240px' }}>
+                            {e.rd_response || <span style={{ color: C.textSub }}>awaiting R&amp;D</span>}
+                            {e.change_made && <div style={{ color: C.textSub, marginTop: '4px' }}>Change: {e.change_made}</div>}
+                            {e.answered_by && <div style={{ color: C.textSub, marginTop: '2px', fontSize: '11px' }}>{e.answered_by}</div>}
+                          </td>
+                          <td style={cell}>
+                            <span style={{ background: e.status === 'Closed' ? C.navy : C.cyan, color: e.status === 'Closed' ? C.white : C.navy, borderRadius: '10px', padding: '2px 10px', fontSize: '11px', fontWeight: 700 }}>{e.status}</span>
+                          </td>
+                          <td style={{ ...cell, whiteSpace: 'nowrap' }}>
+                            {e.status === 'Open' ? (
+                              <>
+                                <button disabled={busy} onClick={() => openRespond(e)} style={{ ...reviewBtn(false), marginRight: '6px' }}>Respond</button>
+                                <button disabled={busy || !e.rd_response} title={e.rd_response ? '' : 'R&D must respond before the entry can be closed'} onClick={() => closeEntry(e.review_id)} style={{ ...reviewBtn(true), opacity: e.rd_response ? 1 : 0.4, cursor: e.rd_response ? 'pointer' : 'default' }}>Close</button>
+                              </>
+                            ) : (
+                              <button disabled={busy} onClick={() => reopenEntry(e.review_id)} style={reviewBtn(false)}>Reopen</button>
+                            )}
+                          </td>
+                        </tr>
+                        {respondId === e.review_id && (
+                          <tr style={{ background: C.ice }}>
+                            <td colSpan={9} style={{ padding: '10px 12px' }}>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'flex-end' }}>
+                                <div style={{ flex: '1 1 320px' }}>
+                                  <label style={reviewLabel}>R&amp;D response (required)</label>
+                                  <textarea rows={2} value={respondForm.rd_response} onChange={ev => setRespondForm(f => ({ ...f, rd_response: ev.target.value }))} style={{ ...reviewInput, width: '100%', resize: 'vertical' }} />
+                                </div>
+                                <div style={{ flex: '1 1 240px' }}>
+                                  <label style={reviewLabel}>Change made</label>
+                                  <input value={respondForm.change_made} onChange={ev => setRespondForm(f => ({ ...f, change_made: ev.target.value }))} style={{ ...reviewInput, width: '100%' }} />
+                                </div>
+                                <label style={{ ...reviewLabel, display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+                                  <input type="checkbox" checked={respondForm.rd_change_needed} onChange={ev => setRespondForm(f => ({ ...f, rd_change_needed: ev.target.checked }))} /> R&amp;D change needed
+                                </label>
+                                <button disabled={busy} onClick={() => submitRespond(e.review_id)} style={reviewBtn(true)}>Save response</button>
+                                <button onClick={() => setRespondId(null)} style={reviewBtn(false)}>Cancel</button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          );
+        })}
+    </div>
+  );
+}
+
+// Sidebar "Stage-gate review": open the log by project code (O459E7 is not an ELN project).
+function ReviewView({ user }) {
+  const [code, setCode]     = useState('');
+  const [active, setActive] = useState('');
+  const valid = REVIEW_CODE_RE.test(code);
+  return (
+    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: C.white }}>
+      <div style={{ padding: '24px 28px 16px', borderBottom: `2px solid ${C.ice}`, flexShrink: 0 }}>
+        <h2 style={{ color: C.navy, fontFamily: FONT, fontSize: '20px', fontWeight: 800, margin: 0 }}>Stage-gate review</h2>
+        <div style={{ color: C.textDim, fontFamily: FONT, fontSize: '12px', marginTop: '3px', marginBottom: '12px' }}>PDR queries and demo-batch observations per project (stage-gate item P-3)</div>
+        <form onSubmit={e => { e.preventDefault(); if (valid) setActive(code); }} style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+          <input value={code} onChange={e => setCode(e.target.value.toUpperCase().trim())} placeholder="Project code, e.g. O459E7" maxLength={12}
+            style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '8px 14px', color: C.blue, fontFamily: FONT, fontSize: '13px', width: '220px', outline: 'none' }} />
+          <button type="submit" disabled={!valid} style={{ ...reviewBtn(true), padding: '8px 16px', opacity: valid ? 1 : 0.4, cursor: valid ? 'pointer' : 'default' }}>Open log</button>
+          {code && !valid && <span style={{ color: C.textSub, fontFamily: FONT, fontSize: '12px' }}>4–12 capital letters or digits</span>}
+        </form>
+      </div>
+      <div style={{ flex: 1, overflowY: 'auto' }}>
+        {active ? <ReviewLogPanel key={active} projectCode={active} user={user} />
+                : <div style={{ padding: '24px 28px', color: C.textSub, fontFamily: FONT, fontSize: '13px' }}>Enter a project code to open its review log.</div>}
+      </div>
     </div>
   );
 }
@@ -1358,10 +1588,11 @@ export default function App() {
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
         {view === 'summary'             && <SummaryView />}
         {view === 'projects'            && <ProjectsView onSelectProject={p => { setSelectedProject(p); setView('project_experiments'); }} />}
-        {view === 'project_experiments' && selectedProject && <ProjectExperimentsView project={selectedProject} onBack={() => { setView('projects'); setSelectedProject(null); }} onSelectExperiment={setSelectedExperiment} />}
+        {view === 'project_experiments' && selectedProject && <ProjectExperimentsView project={selectedProject} user={user} onBack={() => { setView('projects'); setSelectedProject(null); }} onSelectExperiment={setSelectedExperiment} />}
         {view === 'experiments'         && <ExperimentsView onSelectExperiment={setSelectedExperiment} />}
         {view === 'reports'             && <ReportsView />}
         {view === 'meeting'             && <MeetingCopilotView user={user} />}
+        {view === 'review'              && <ReviewView user={user} />}
         {selectedExperiment && <ExperimentDetailPanel experiment={selectedExperiment} onClose={() => setSelectedExperiment(null)} />}
       </div>
 
