@@ -60,7 +60,7 @@ items:
   # --- Stage 1: lab + sample ---
   - id: L-1
     item: "PHA Level 1 done and approved before the first experiment"
-    criterion: "PHA L1 sheet + executive summary"
+    criterion: "PHA L1 sheet + executive summary. List the PHA Level 1 file of every process step in the evidence."
     class: Critical
     hard_stop: false
     owner_role: Chemist

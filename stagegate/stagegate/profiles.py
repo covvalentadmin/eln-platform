@@ -6,8 +6,15 @@
           hard-coded below; GuardedWriter refuses any other write BEFORE the API call.
 
 crams rules:
-  - never create or delete a Project Tracker, Lab Scale or Project Query record (the one exception:
-    `seed-fx` creates one Lab Scale record for a code in SG_TEST_CODES)
+  - never create or delete a Project Tracker, Lab Scale or Project Query record (seed-fx's Lab Scale create stays
+    blocked by the V4.1 workflow guard)
+  - never write Project Query (V4.1 workflow guard: its edit workflow acts on current values on every save)
+  - V5: status writes Lab Scale sg_enabled / checkpoint_status / sg_l8_ok, changed values only, and skips a record
+    whose workflow would re-fire (send_to_pd = Yes, order_plac or rm_deliver filled) until LABSCALE_FIRE_ONCE_LIVE
+  - V5: Checklist evidence_url / ticked edits only with CHECKLIST_EDITS_LIVE, Sourcing Readiness only with
+    SOURCING_WRITES_LIVE (data/settings.yaml); off, live runs list them as "would ..." and make none
+  - V5: backfill-flags writes only the fire-once flag fields of addendum D/E (BACKFILL_FLAGS), never a trigger
+  - V5: dates are written YYYY-MM-DD only; a v2 field missing from the live app is skipped and noted once
   - never write end_applic_1, never write Project Tracker sg_enabled, never write a Send to / Send for field,
     never write Checklist finance_sent (V4.1)
   - baseline writes a Project Tracker role field only while it is empty (V4.1, create-only)
@@ -30,8 +37,15 @@ CHECKLIST = "STA077565"         # Stage-Gate Checklist (same fields as SG-TEST G
 LAB_SCALE = "VEN417614"         # 3. Lab Scale Development: G1 hand-over + G2 checks
 PROJECT_QUERY = "PRO348491"     # 1. Project Query: status category guard
 TASK_TRACKER = "RUB799831"      # read only: post-write check that no workflow created tasks
+# V5 (IDs from the saved app definitions, 24 Dec 2026)
+RD_UPDATE = "PRO965413"         # 2. R&D Update: G1-09 (norms_status); backfill-flags --app rd
+PROCESS_DESIGN = "QPG427984"    # Process Design: G3 auto-evidence (read only)
+SOURCING = "CVB534684"          # Sourcing Readiness: sr_lines_pass / sr_ready_* (SOURCING_WRITES_LIVE)
+PILOT = "LAB467963"             # 4. Pilot: P-9 batch yields; backfill-flags --app pilot
 APP_LABELS = {PROJECT_TRACKER: "Project Tracker", CHECKLIST: "Checklist", LAB_SCALE: "Lab Scale",
-              PROJECT_QUERY: "Project Query"}
+              PROJECT_QUERY: "Project Query", RD_UPDATE: "R&D Update", PROCESS_DESIGN: "Process Design",
+              SOURCING: "Sourcing Readiness", PILOT: "Pilot"}
+RD_KEY, PD_KEY, SR_KEY, PILOT_KEY = "project_co", "project_fo_1", "project_fo", "project_co"
 
 # ---------------------------------------------------------------- Project Tracker field map
 PT_KEY, PT_KEY_FALLBACK = "code_proj", "project_co"
@@ -49,18 +63,27 @@ RISK_MAX_COPIES = 30
 # rejected as a multi-value ("Multiple values are not allowed"). Text fields are written flat; reads are flat.
 # (Verified on O459E6, 2026-12-11.)
 RISK_SELECT_FIELDS = frozenset({"risk_score", "risk_confidence"})
-PT_SEND = {"G1": "send_to_rd", "G2": "send_to_pilot"}   # read only: the people's gate decision
+PT_SEND = {"G1": "send_to_rd", "G2": "send_to_pilot", "G3": "send_to_comm"}   # read only: the people's decision
 # Read only (V3.1). The live PT edit workflow resets the Send toggle to "No" after it fires and fills this marker
 # (task_for_r_1 = "Sample to be initiated"), so a filled marker also means the gate was decided.
+# G3 has no marker (V5): the send_to_comm branch only sends one email, so send_to_comm = "Yes" is the decision.
 PT_MARKER = {"G1": "task_for_r_1", "G2": "task_for_p"}
 PT_QUERY_LINK = "@get_data_f"                           # Project Query submission ID
 PT_GATE, PT_CLEARED = "sg_current_gate", "sg_cleared_stage"
 PT_CATEGORY, PT_BLOCKERS = "current_st_2", "sg_blockers"
 GATE_LABELS = {"G1": "G1 Proposal", "G2": "G2 Sample", "G3": "G3 Pilot"}
-LABEL_GATES = {"": "G1", "G1 Proposal": "G1", "G2 Sample": "G2"}
+LABEL_GATES = {"": "G1", "G1 Proposal": "G1", "G2 Sample": "G2", "G3 Pilot": "G3"}
 STAGE_RANK = {"Proposal": 1, "Lab Sample": 2, "Pilot Batch": 3, "Campaign": 4}  # anything else: 1
 CLEARED_BY_GATE = {"G1": "Lab Sample", "G2": "Pilot Batch", "G3": "Campaign"}
 READY_FIELD = {"G1": "sg_g1_ready", "G2": "sg_g2_ready"}
+# V5 (addendum A): G3's guard field. Unlike G1/G2 it is "Yes" when every G3 CRITICAL item is closed (or G3 is
+# baselined / the project is already in Campaign). Written only for projects at G3, so G1/G2 writes are unchanged.
+G3_READY = "sg_g3_ready"
+DEV_TYPE = "dev_type"                       # Project Tracker, from Project Query dev_fam (addendum A)
+CHEMIST_BASELINE = "sg_chemist_baseline"    # Project Tracker: the chemist the checklist was built for
+PILOT_STARTED = "pilot_ini_1"               # Project Tracker: filled once the pilot has started (addendum C)
+PQ_DEV_FAM = "dev_fam"
+DEV_TYPES = ("Development", "Familiarization")
 
 
 @dataclass(frozen=True)
@@ -78,8 +101,9 @@ START_POINTS = {
     "proposal": StartPoint("G1", "Proposal"),
     "lab sample": StartPoint("G2", "Lab Sample", ("G1",)),
     "sample": StartPoint("G2", "Lab Sample", ("G1",)),
-    "pilot batch": StartPoint("G3", "Pilot Batch", ("G1", "G2"), checklist=False),
-    # cleared "Campaign", not "Pilot Batch": sg_stage_guard blocks every save of a record past its cleared stage
+    "pilot batch": StartPoint("G3", "Pilot Batch", ("G1", "G2")),     # V5: G3 template (data/g3_core.yaml)
+    # cleared "Campaign", not "Pilot Batch": sg_stage_guard blocks every save of a record past its cleared stage.
+    # G3 is already passed: no G3 items, sg_g3_ready = Yes (addendum A).
     "campaign": StartPoint("G3", "Campaign", ("G1", "G2"), checklist=False),
 }
 
@@ -91,6 +115,38 @@ LS_LOOKUP = "get_data_f_1"
 L8_ITEM = "L-8"
 L8_OK_STATUSES = ("Approve", "Approve with conditions", "Not applicable")
 PQ_KEY, PQ_CATEGORY = "project_co", "current_st_2"
+# V5 Lab Scale safety rule (ticket #1): until Lab Scale v2 (fire-once flags) is live, an edit re-runs these
+# workflow steps on the record's current values. A record is written only if none of them is set.
+LS_REFIRE = (("send_to_pd", "Yes"), ("order_plac", None), ("rm_deliver", None))   # None: any non-empty value
+# V5.1: branches "if" / "if_6" (send_to_su = Yes) create, or archive and recreate, the Supply task and email
+# team.supply on EVERY edit; v2 has no fire-once flag for them, so this check stays when LABSCALE_FIRE_ONCE_LIVE is on.
+LS_SEND_TO_SUPPLY = "send_to_su"
+
+# ---------------------------------------------------------------- V5 read-only evidence sources
+# Process Design (QPG427984): every field the script reads, in one map. None = no field ID yet: the item stays
+# manual and the dry run says "source not built yet" (P-3 waits for ELN build B8, P-5 for B7).
+PD_FIELDS = {
+    "pdr_status": "pdr_status", "pdr_approved_date": "pdr_approved_date",        # P-4 (Approved)
+    "pdr_rd_sign": "pdr_rd_sign", "pdr_pe_sign": "pdr_pe_sign",                 # P-4 evidence: R&D, Process Eng.
+    "pfd_ack_sign": "pfd_ack_sign", "pfd_ack_date": "pfd_ack_date",             # P-6
+    "pd_opt_report": "pd_opt_report", "pd_stability": "pd_stability", "pd_dsc_rc": "pd_dsc_rc",   # P-2
+    "pd_mass_balance": "pd_mass_balance", "pd_solvent_rec": "pd_solvent_rec",
+    "tech_trans_1": "tech_trans_1", "closure_re": "closure_re",                 # GATE-2 evidence until the signatures
+    "norms_result": None,                                                       # P-3 (B8)
+    "open_review_entries": None,                                                # P-5 (B7)
+    "tt_sign_pd": None, "tt_sign_rd": None, "tt_sign_em": None,                 # GATE-2 tech-transfer signatures
+}
+P2_UPLOADS = ("pd_opt_report", "pd_stability", "pd_dsc_rc", "pd_mass_balance", "pd_solvent_rec")
+# 2. R&D Update (G1-09) and Project Tracker (G1-09, P-7)
+RD_NORMS_STATUS, RD_NORMS_DATE, RD_STATUS = "norms_status", "norms_sign_date", "status"
+RD_STATUS_TEXT = {"RMC Approval": "RMC sent, awaiting approval"}               # E3
+PT_SAMPLE_BUDGET = ("budget_sample_file", "pm_sign_sample", "pm_sign_sample_date")
+PT_PILOT_BUDGET = ("budget_pilot_file", "pm_sign_pilot", "pm_sign_pilot_date")
+# Sourcing Readiness: repeating RM lines (parallel lists) and the summary the script writes (addendum A)
+SR_STAGE, SR_COA, SR_QC = "rm_stage", "rm_coa_status", "rm_qc_sign"
+SR_STAGES = (("lab", "Lab", "sr_ready_lab"), ("pilot", "Pilot", "sr_ready_pilot"), ("comm", "Comm", "sr_ready_comm"))
+SR_SUMMARY = "sr_lines_pass"
+PILOT_YIELD = "batch_yield"                                                     # 4. Pilot repeating (P-9)
 
 # ---------------------------------------------------------------- write allowlists (hard-coded)
 CHECKLIST_FIELDS = frozenset({
@@ -100,13 +156,43 @@ CHECKLIST_FIELDS = frozenset({
     "done_by"})   # = engine.Item.to_clappia() keys + done_by (V4.1, crams only; read-only in the app, sent on create)
 PT_WRITES = frozenset({"sg_current_gate", "traffic_light", "open_critical", "open_standard", "unacked_notes",
                        "sg_blockers", "checkpoint_status", "sg_g1_ready", "sg_g2_ready", "sg_cleared_stage",
-                       "last_engine_run"})
+                       "last_engine_run",
+                       G3_READY, DEV_TYPE, CHEMIST_BASELINE})   # V5 (addendum A); sg_chemist_baseline write-once
 LS_WRITES = frozenset({"sg_enabled", "checkpoint_status", "sg_l8_ok"})
 PQ_WRITES = frozenset({"sg_enabled", "sg_cleared_stage"})
+SR_WRITES = frozenset({SR_SUMMARY, *(f for _, _, f in SR_STAGES)})
+# V5 auto-evidence (ticket #7, G1-09): the only Checklist fields the engine edits. Never a value a person entered
+# (evidence_url only while empty; ticked only while empty or "No", never unticked); CHECKLIST_EDITS_LIVE.
+CHECKLIST_EDITS = frozenset({"evidence_url", "ticked"})
 # V4.1: role fields baseline may fill, CREATE-ONLY: written only while empty (fill_problems, checked before the edit).
 BASELINE_ROLE_FILLS = frozenset({"sponsor_email", "project_lead_email", "rd_lead_email", "chemist_email",
                                  "analytical_lead_email", "procurement_email", "process_lead_email"})
-BASELINE_PT_WRITES = frozenset({PT_GATE, PT_CLEARED, PT_BLOCKERS, *READY_FIELD.values(), *BASELINE_ROLE_FILLS})
+# V5: baseline fills sg_chemist_baseline only while empty; status moves it to the new chemist after a C0-0b Note (V5.1)
+CREATE_ONLY = BASELINE_ROLE_FILLS | {CHEMIST_BASELINE}
+BASELINE_PT_WRITES = frozenset({PT_GATE, PT_CLEARED, PT_BLOCKERS, *READY_FIELD.values(), *BASELINE_ROLE_FILLS,
+                                G3_READY, DEV_TYPE, CHEMIST_BASELINE,
+                                "checkpoint_status"})      # V5 addendum C: "Yes — pilot already started (baselined)"
+# V5 backfill-flags (addendum D/E): the fire-once flags per app, and nothing else. A trigger field is never in here.
+BACKFILL_FLAGS = {
+    LAB_SCALE: frozenset({"pd_docs_sent", "rm_delivery_task", "rm_approval_sent"}),
+    RD_UPDATE: frozenset({"sg_review_sent", "sg_process_sent", "sg_goahead_sent", "sg_norms_email_sent",
+                          "norms_sign_ref"}),
+    PROJECT_QUERY: frozenset({"sg_rd_sent", "sg_process_sent", "sg_supp_sent", "sg_pdb_created"}),
+    PILOT: frozenset({"rm_delivery_key", "rm_delivery_task"}),
+}
+# V5: fields that exist only in an app's v2 version (addendum A, B, D, E4). Until the app is listed in settings.yaml
+# V2_LIVE_APPS, such a field counts as available only on a record that carries it; otherwise it is "not available
+# yet" (skipped, noted once). Any OTHER field missing from a record is simply empty: Clappia leaves out fields that
+# did not exist when the record was last saved, so a missing v1 field is never "not available".
+V2_FIELDS = {
+    "Project Tracker": frozenset({G3_READY, DEV_TYPE, CHEMIST_BASELINE, *PT_SAMPLE_BUDGET, *PT_PILOT_BUDGET}),
+    "Lab Scale": BACKFILL_FLAGS[LAB_SCALE],
+    "R&D Update": frozenset({RD_NORMS_STATUS, RD_NORMS_DATE, "norms_sign"}) | BACKFILL_FLAGS[RD_UPDATE],
+    "Project Query": frozenset({PQ_DEV_FAM}) | BACKFILL_FLAGS[PROJECT_QUERY],
+    "Sourcing Readiness": frozenset({SR_STAGE, SR_COA, SR_QC}) | SR_WRITES,
+    "Process Design": frozenset(f for f in PD_FIELDS.values() if f),
+    "Pilot": frozenset({PILOT_YIELD}) | BACKFILL_FLAGS[PILOT],
+}
 SEED_PT_WRITES = frozenset(PT_ROLE_FIELDS + PT_CHARTER_FIELDS + PT_RISK_FIELDS)
 SEED_LS_CREATE = frozenset({"get_data_f_1", "sg_enabled"})
 
@@ -114,12 +200,19 @@ SEED_LS_CREATE = frozenset({"get_data_f_1", "sg_enabled"})
 ALLOWED = {
     ("engine", "create", CHECKLIST): CHECKLIST_FIELDS,
     ("engine", "edit", PROJECT_TRACKER): PT_WRITES,
-    # V4.1: no ("engine", "edit", LAB_SCALE / PROJECT_QUERY) until their workflows are guarded (WORKFLOW_GUARDED)
+    # V5: status writes Lab Scale again, with the per-record safety rule (LS_REFIRE, crams.labscale_refire).
+    # Still no ("engine", "edit", PROJECT_QUERY) until its workflow is guarded (WORKFLOW_GUARDED).
+    ("engine", "edit", LAB_SCALE): LS_WRITES,
+    ("engine", "edit", SOURCING): SR_WRITES,          # V5; live only with SOURCING_WRITES_LIVE
+    ("engine", "edit", CHECKLIST): CHECKLIST_EDITS,   # V5; live only with CHECKLIST_EDITS_LIVE
     ("baseline", "create", CHECKLIST): CHECKLIST_FIELDS,
     ("baseline", "edit", PROJECT_TRACKER): BASELINE_PT_WRITES,
     ("seed", "edit", PROJECT_TRACKER): SEED_PT_WRITES,
     ("seed", "create", LAB_SCALE): SEED_LS_CREATE,
+    **{("backfill", "edit", app): flags for app, flags in BACKFILL_FLAGS.items()},
 }
+# V5: the one place a WORKFLOW_GUARDED field may still be written (Lab Scale, with the safety rule).
+GUARD_EXCEPTIONS = frozenset({("engine", "edit", LAB_SCALE)})
 # Any app, any mode: End Application, the hand-off workflow markers, the status category and status, and the
 # Checklist finance_sent flag (V4.1: a Clappia workflow owns it).
 NEVER_WRITE = frozenset({"end_applic_1", "task_for_r_1", "task_for_p", "current_st_2", "current_st_3",
@@ -132,15 +225,19 @@ NEVER_PREFIXES = ("send_to", "send_for")        # the people's Send to / Send fo
 # unconditional) on every edit; Lab Scale's (28 email steps) is unchecked. Until those workflows are guarded, no
 # command in any mode writes these fields in these apps (per app: Project Tracker's own fields of the same names,
 # e.g. sg_cleared_stage and checkpoint_status, are not affected).
+# V5: Lab Scale is written by status again under the per-record safety rule (GUARD_EXCEPTIONS); every other mode
+# (seed-fx's Lab Scale create) stays blocked.
 WORKFLOW_GUARDED = {LAB_SCALE: LS_WRITES, PROJECT_QUERY: PQ_WRITES}
 
 # Select fields per app: written as ["value"]. MULTI: multi-select (V2-16 comparison).
+# V5 assumption: the new v2 Yes/No and type fields are dropdowns like sg_g1_ready (sg_g3_ready, dev_type, sr_ready_*).
 SELECT_FIELDS = {
     PROJECT_TRACKER: frozenset({"sg_current_gate", "traffic_light", "sg_g1_ready", "sg_g2_ready", "sg_cleared_stage",
-                                "stages_in_scope", "gmp_status", "method_status"}),
+                                "stages_in_scope", "gmp_status", "method_status", G3_READY, DEV_TYPE}),
     LAB_SCALE: frozenset({"sg_enabled", "sg_l8_ok"}),
     PROJECT_QUERY: frozenset({"sg_enabled", "sg_cleared_stage"}),
-    CHECKLIST: frozenset({"gate", "source", "item_class", "hard_stop", "superseded", "checkpoint"}),
+    CHECKLIST: frozenset({"gate", "source", "item_class", "hard_stop", "superseded", "checkpoint", "ticked"}),
+    SOURCING: frozenset({f for _, _, f in SR_STAGES}),
 }
 MULTI_SELECT = {PROJECT_TRACKER: frozenset({"stages_in_scope"})}
 
@@ -169,7 +266,7 @@ def write_problems(mode: str, op: str, app: str, fields) -> list:
         return [f"{mode} may not {op} {label} records"]
     probs = []
     guarded = sorted(fields & WORKFLOW_GUARDED.get(app, frozenset()))
-    if guarded:
+    if guarded and (mode, op, app) not in GUARD_EXCEPTIONS:
         probs.append(f"{label} field(s) {guarded} are never written: its workflow is not guarded yet")
     if not fields:
         probs.append(f"empty {op} on {label}")
@@ -189,7 +286,7 @@ class GuardedWriter:
     """The only way crams code writes. check() raises WriteRefused before the client is touched."""
 
     def __init__(self, client, mode: str):
-        if mode not in ("engine", "seed", "baseline"):
+        if mode not in ("engine", "seed", "baseline", "backfill"):
             raise ValueError(f"unknown write mode {mode!r}")
         self.client, self.mode = client, mode
 
@@ -230,10 +327,10 @@ def load_allowlist() -> list:
 
 
 def fill_problems(stored: dict, fields) -> list:
-    """V4.1 create-only role fields: why writing `fields` over the record `stored` (raw or normalised) is refused.
-    A role field may be written only while it is empty."""
+    """V4.1 create-only role fields (V5: and sg_chemist_baseline): why writing `fields` over the record `stored` (raw
+    or normalised) is refused. Such a field may be written only while it is empty."""
     return [f"Project Tracker {f} already holds {value(stored.get(f))!r}; create-only, not overwritten"
-            for f in sorted(set(fields) & BASELINE_ROLE_FILLS) if value(stored.get(f)).strip()]
+            for f in sorted(set(fields) & CREATE_ONLY) if value(stored.get(f)).strip()]
 
 
 _BASELINED_PART = re.compile(r"(G[1-4]): baselined \S.*")
@@ -297,13 +394,16 @@ def stage_rank(stage: str) -> int:
     return STAGE_RANK.get(leaf, 1)
 
 
-def next_cleared(current: str, g1_passed: bool, g2_passed: bool) -> str:
+def next_cleared(current: str, g1_passed: bool, g2_passed: bool, g3_green: bool = False) -> str:
     """sg_cleared_stage after this run. Never moves backwards: the result is the higher of the stored
-    stage and what the gates now clear (G1 -> Lab Sample; G2, only after G1 -> Pilot Batch)."""
+    stage and what the gates now clear (G1 -> Lab Sample; G2, only after G1 -> Pilot Batch; V5: G3 Green, only
+    after G1 and G2 -> Campaign)."""
     target = "Proposal"
     if g1_passed:
         target = CLEARED_BY_GATE["G1"]
         if g2_passed:
             target = CLEARED_BY_GATE["G2"]
+            if g3_green:
+                target = CLEARED_BY_GATE["G3"]
     cur = current if current in STAGE_RANK else "Proposal"
     return cur if STAGE_RANK[cur] >= STAGE_RANK[target] else target

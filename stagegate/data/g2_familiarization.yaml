@@ -1,0 +1,5 @@
+# V5 (ticket #3): G2 item IDs dropped for a Familiarization project (Project Tracker dev_type = "Familiarization",
+# copied from Project Query dev_fam). `open-gate --gate G2` and `baseline` skip these items.
+# Default: empty, i.e. the full G2 checklist (decision #8 is open).
+version: 1
+drop: []

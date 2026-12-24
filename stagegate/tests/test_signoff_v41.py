@@ -256,12 +256,22 @@ def test_no_suggestion_leaves_chemist_empty_and_run_continues(world, e, why):
     assert pt(fake, "P2")["sg_current_gate"] == "G3 Pilot"
 
 
-def test_g3_gets_gate_and_role_fields_but_no_chemist_and_no_items(world):
-    fake = world(project("P1", "Pilot Batch", roles=False))
+def test_campaign_gets_gate_and_role_fields_but_no_chemist_and_no_items(world):
+    """V5: Campaign (G3 already passed) has no checklist; Pilot Batch gets the G3 template and the ELN chemist."""
+    fake = world(project("P1", "Campaign", roles=False))
     code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
     v = pt(fake, "P1")
     assert code == EXIT_OK and fake.creates() == [] and v["chemist_email"] == "" and v["sponsor_email"] == SANCHIT
-    assert "not written (G3: no checklist to confirm it)" in out and v["sg_current_gate"] == "G3 Pilot"
+    assert "not written (Campaign: no checklist to confirm it)" in out and v["sg_current_gate"] == "G3 Pilot"
+
+
+def test_pilot_batch_gets_g3_items_and_the_eln_chemist(world):
+    fake = world(project("P1", "Pilot Batch", roles=False))
+    code, out, _ = _run(fake, e=StubEln({"P1": ATUL_ROWS}))
+    v = pt(fake, "P1")
+    ids = [c["data"]["item_id"] for c in fake.creates()]
+    assert code == EXIT_OK and v["chemist_email"] == "atul.nipate@covvalent.com" and v["sg_current_gate"] == "G3 Pilot"
+    assert ids == ["P-1", "P-2", "P-3", "P-4", "P-5", "P-6", "P-7", "P-8", "P-9", "P-10", "GATE-2", "C0-0"]
 
 
 def test_held_items_mean_no_chemist_fill(world):

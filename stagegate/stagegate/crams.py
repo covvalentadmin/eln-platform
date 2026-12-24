@@ -37,23 +37,31 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+import yaml
+
+from stagegate import evidence, fields
 from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
-from stagegate.engine import Item, build_checklist, build_core_items, load_library
+from stagegate.engine import CHECKPOINT_LABELS, DATA_DIR, Item, build_checklist, build_core_items, load_library
+from stagegate.fields import available
 from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, guard_enabled, load_config,
                               to_payload)
 from stagegate.pilot import entry_violations, refuse
-from stagegate.profiles import (CHECKLIST, CLEARED_BY_GATE, GATE_LABELS, LAB_SCALE, LABEL_GATES, LS_KEY, LS_LOOKUP,
-                                LS_OWNERSHIP, MULTI_SELECT, PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER,
-                                PT_CHARTER_FIELDS, PT_CLEARED, PT_GATE, PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK,
-                                PT_MARKER, PT_RISK_FIELDS, PT_ROLE_FIELDS, PT_SEND, PT_SWITCH, READY_FIELD,
-                                RISK_MAX_COPIES, RISK_SELECT_FIELDS, SELECT_FIELDS, STAGE_RANK, WORKFLOW_GUARDED,
-                                GuardedWriter, WriteRefused, changed, crams_settings, load_allowlist, next_cleared,
-                                parse_test_codes, rfv, split_baselined, value)
+from stagegate.profiles import (CHECKLIST, CHEMIST_BASELINE, CLEARED_BY_GATE, DEV_TYPE, DEV_TYPES, G3_READY,
+                                GATE_LABELS, LAB_SCALE, LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, LS_REFIRE,
+                                LS_SEND_TO_SUPPLY, MULTI_SELECT, PD_KEY, PILOT, PILOT_KEY, PILOT_STARTED, PQ_DEV_FAM, PQ_KEY,
+                                PROCESS_DESIGN, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED,
+                                PT_GATE, PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_RISK_FIELDS,
+                                PT_ROLE_FIELDS, PT_SEND, PT_SWITCH, RD_KEY, RD_STATUS_TEXT, RD_UPDATE,
+                                READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS, SELECT_FIELDS, SOURCING, SR_KEY,
+                                STAGE_RANK, WORKFLOW_GUARDED, GuardedWriter, WriteRefused, changed, crams_settings,
+                                fill_problems, load_allowlist, next_cleared, parse_test_codes, rfv, split_baselined,
+                                value)
 from stagegate.readback import TARGET, ReadBack
-from stagegate.readiness import evaluate, experiments_may_start
+from stagegate.readiness import evaluate, experiments_may_start, is_closed
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
-from stagegate.signoff import assign_signers, item_problems, load_signers, record_problems, refuse_unsigned
+from stagegate.signoff import (CHEMIST_CHANGED, assign_signers, chemist_changed_item, first_address, item_problems,
+                               load_signers, record_problems, refuse_unsigned)
 from stagegate.status import utc_stamp
 
 END_APP_FIELD = "end_applic_1"
@@ -61,11 +69,58 @@ G1_NOT_CLEARED = "No — G1 not cleared"
 G2_NOT_OPENED = "No — G2 not opened"
 PASSED_BLOCKERS = "None - gate passed"
 # V3.1: (toggle, workflow marker) per gate; decided if toggle == "Yes" or marker non-empty. Read only.
-PT_DECIDED = {g: (PT_SEND[g], PT_MARKER[g]) for g in PT_SEND}
-DECISION_LABEL = {"G1": "Send to R&D", "G2": "Send to pilot"}
+# V5: G3 has no marker (send_to_comm only sends an email): the toggle alone decides.
+PT_DECIDED = {g: (PT_SEND[g], PT_MARKER.get(g, "")) for g in PT_SEND}
+DECISION_LABEL = {"G1": "Send to R&D", "G2": "Send to pilot", "G3": "Send to commercial"}
 OWNERSHIP_LABEL = "Lab Scale ownership"
 APPROVED = ("Approve", "Approve with conditions")
-SUPPORTED_OPEN = {"G2": {"previous": "G1"}}
+SUPPORTED_OPEN = {"G2": {"previous": "G1"}, "G3": {"previous": "G2"}}
+
+# V5 (addendum C): the Project Tracker sg_pilot_start_guard blocks every save of a G3 record whose pilot has started
+# (pilot_ini_1 filled) unless checkpoint_status starts with "Yes".
+PILOT_STARTED_BASELINED = "Yes — pilot already started (baselined)"
+PILOT_STARTED_TEXT = "Yes — pilot already started"
+PRE_PILOT = CHECKPOINT_LABELS["pre_pilot"]
+# V5 switches (data/settings.yaml). Off: live runs list these writes as "would ..." and make none of them.
+LS_SWITCH, CHECKLIST_SWITCH, SOURCING_SWITCH = "LABSCALE_FIRE_ONCE_LIVE", "CHECKLIST_EDITS_LIVE", "SOURCING_WRITES_LIVE"
+V2_SWITCH = "V2_LIVE_APPS"   # app labels whose live version is v2: their v2 fields count as available (fields.py)
+LS_REFIRE_TEXT = "Lab Scale workflow would re-fire"
+LS_SUPPLY_TEXT = f"{LS_REFIRE_TEXT} (Send to Supply = Yes)"
+FAMILIARIZATION_PATH = DATA_DIR / "g2_familiarization.yaml"
+
+
+def switch_on(settings: dict, name: str) -> bool:
+    return settings.get(name) is True
+
+
+def familiarization_drop() -> frozenset:
+    """G2 item IDs a Familiarization project does not get (data/g2_familiarization.yaml; default none)."""
+    if not FAMILIARIZATION_PATH.is_file():
+        return frozenset()
+    doc = yaml.safe_load(FAMILIARIZATION_PATH.read_text(encoding="utf-8")) or {}
+    return frozenset(str(x) for x in (doc.get("drop") or []))
+
+
+def core_items(pm: dict, lib, gate: str) -> tuple:
+    """(core items of `gate` for the project, IDs dropped). V5 ticket #3: a G2 Familiarization project
+    (Project Tracker dev_type) skips the items in data/g2_familiarization.yaml."""
+    items = build_core_items(pm, lib, gate)
+    if gate != "G2" or pm.get(DEV_TYPE, "") != "Familiarization":
+        return items, []
+    drop = familiarization_drop()
+    return [it for it in items if it.item_id not in drop], sorted(it.item_id for it in items if it.item_id in drop)
+
+
+def pilot_started(pt: dict) -> bool:
+    return bool(value((pt.get("submissionFieldValues") or {}).get(PILOT_STARTED)).strip())
+
+
+def labscale_refire(rec: dict) -> str:
+    """V5 ticket #1 safety rule: why editing this Lab Scale record would re-run its workflow ("" = safe)."""
+    v = rfv(rec)
+    hits = [f"{f} = {v.get(f)!r}" for f, want in LS_REFIRE
+            if (v.get(f, "").strip() == want if want else v.get(f, "").strip())]
+    return "; ".join(hits)
 
 
 # ---------------------------------------------------------------- shared
@@ -130,7 +185,8 @@ def read_back(client, pc: str, sleep, out) -> ReadBack:
     return ReadBack({PROJECT_TRACKER: lambda: read_project(client, pc),
                      CHECKLIST: lambda: client.get_submissions(CHECKLIST, {"project_code": pc}),
                      LAB_SCALE: lambda: client.get_submissions(LAB_SCALE, {LS_KEY: pc}),
-                     PROJECT_QUERY: lambda: client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc})},
+                     PROJECT_QUERY: lambda: client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc}),
+                     SOURCING: lambda: client.get_submissions(SOURCING, {SR_KEY: pc})},
                     changed, sleep, out)
 
 
@@ -165,7 +221,9 @@ def _render(rows, out, dry_run: bool, keys_live=("created", "updated", "skipped"
     for s, t, d in rows:
         print(f"  {s:12} {t}" + (f"  -- {d}" if d else ""), file=out)
     keys = ["would create", "would update", "skipped", "error"] if dry_run else list(keys_live)
-    keys += ["info"] if any(s == "info" for s, _, _ in rows) else []
+    # V5: writes behind a switch that is off are listed as "would ..." in live runs too
+    keys += [k for k in ("would update", "would edit", "edited", "info")
+             if k not in keys and any(s == k for s, _, _ in rows)]
     totals = ", ".join(f"{k}={sum(1 for s, _, _ in rows if s == k)}" for k in keys)
     print(f"\nsummary{' (DRY RUN, read only, nothing written)' if dry_run else ''}: {totals}", file=out)
 
@@ -198,8 +256,20 @@ def _create_items(writer, items, existing, dry_run, rows, rb: ReadBack, confirm:
             existing.add(it.idempotency_key)
             rb.wrote(CHECKLIST, "Checklist item", sid, p)
         except ClappiaError as ex:
+            if missing_option(ex, it):
+                rows.append(("error", target, f"{ex} -- the Checklist \"Must close before\" dropdown has no option "
+                                              f"{PRE_PILOT!r}: add it in Clappia, then re-run. No further items "
+                                              "created"))
+                break
             rows.append(("error", target, str(ex)))
     return _confirm(rb, rows) if confirm else True
+
+
+def missing_option(ex: Exception, it) -> bool:
+    """V5: a live create of a "Before pilot start" item rejected for its checkpoint value (the option is added to the
+    Clappia dropdown by hand before the first live G3 run): stop with a clear message instead of failing every item."""
+    msg = str(ex)
+    return getattr(it, "checkpoint", "") == "pre_pilot" and (PRE_PILOT in msg or "checkpoint" in msg.casefold())
 
 
 # ---------------------------------------------------------------- inject
@@ -274,6 +344,12 @@ class State:
     records: list        # checklist items, rfv()
     lab: list            # Lab Scale submissions for pc (raw)
     query: list          # Project Query submissions for pc (raw)
+    # V5 (raw; read only for the gate that needs them: R&D Update at G1, Process Design and Pilot at G3)
+    sr: list = dataclasses.field(default_factory=list)       # Sourcing Readiness
+    rd: list = dataclasses.field(default_factory=list)       # 2. R&D Update
+    pd: list = dataclasses.field(default_factory=list)       # Process Design
+    pilot: list = dataclasses.field(default_factory=list)    # 4. Pilot
+    sids: dict = dataclasses.field(default_factory=dict)     # Checklist idempotency_key -> submissionId
 
     @property
     def lab_one(self) -> Optional[dict]:
@@ -291,7 +367,7 @@ class State:
 
     def decided(self, gate: str) -> bool:
         toggle, marker = PT_DECIDED[gate]
-        return self.pm.get(toggle, "") == "Yes" or bool(self.pm.get(marker, "").strip())
+        return self.pm.get(toggle, "") == "Yes" or bool(marker and self.pm.get(marker, "").strip())
 
     def green_now(self, gate: str) -> bool:
         ok = self.items_closed(gate) and self.decided(gate)
@@ -341,23 +417,53 @@ def signed_records(records: list) -> list:
     return out
 
 
-def read_state(client, pc: str) -> tuple:
-    """(State or None, problem). Reads Project Tracker, Checklist, Lab Scale, Project Query."""
+def read_state(client, pc: str, extra: bool = False) -> tuple:
+    """(State or None, problem). Reads Project Tracker, Checklist, Lab Scale, Project Query.
+    extra (V5, status): also Sourcing Readiness, plus R&D Update at G1 (G1-09) and Process Design + 4. Pilot at G3
+    (auto-evidence); with a bulk Snapshot each app is read once for every project, on first use."""
     found = read_project(client, pc)
     prob = project_problem(found, pc)
     if prob:
         return None, prob
-    records = signed_records([rfv(s) for s in client.get_submissions(CHECKLIST, {"project_code": pc})])
+    raw = client.get_submissions(CHECKLIST, {"project_code": pc})
+    records = signed_records([rfv(s) for s in raw])
     lab = client.get_submissions(LAB_SCALE, {LS_KEY: pc})
     query = client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc})
-    return State(pc, found[0], engine_project(found[0], pc), records, lab, query), None
+    st = State(pc, found[0], engine_project(found[0], pc), records, lab, query,
+               sids={value(s.get("submissionFieldValues", {}).get("idempotency_key")): s.get("submissionId", "")
+                     for s in raw})
+    if extra:
+        gate = LABEL_GATES.get(st.pm.get(PT_GATE, ""))
+        st.sr = client.get_submissions(SOURCING, {SR_KEY: pc})
+        if gate == "G1":
+            st.rd = client.get_submissions(RD_UPDATE, {RD_KEY: pc})
+        if gate == "G3" and any(r.get("gate") == "G3" for r in records):
+            st.pd = client.get_submissions(PROCESS_DESIGN, {PD_KEY: pc})
+            st.pilot = client.get_submissions(PILOT, {PILOT_KEY: pc})
+    return st, None
 
 
 # ---------------------------------------------------------------- status
 def checkpoint_text(st: State, current: str) -> str:
+    if current == "G3":
+        return pilot_may_start(st)
     if current == "G2":
         return experiments_may_start(st.records, "G2")
     return G2_NOT_OPENED if st.passed("G1") else G1_NOT_CLEARED
+
+
+def pilot_may_start(st: State) -> str:
+    """V5 checkpoint_status at G3: Yes only when every G3 item due "Before pilot start" (P-1, P-6, P-7, P-8) is closed.
+    Once the pilot has started (pilot_ini_1 filled) the text always starts with "Yes" (addendum C: the
+    sg_pilot_start_guard blocks every save otherwise); still-open items are named after it."""
+    pre = [r for r in st.records if r.get("superseded") != "Yes" and r.get("gate") == "G3"
+           and r.get("checkpoint") == PRE_PILOT]
+    open_ = sorted(r["item_id"] for r in pre if not is_closed(r))
+    if pilot_started(st.pt):
+        return PILOT_STARTED_TEXT + (f"; open: {', '.join(open_)}" if open_ else "")
+    if not pre:
+        return "No — no G3 items before pilot start found"
+    return "Yes — pilot may start" if not open_ else "No — pilot may not start; open: " + ", ".join(open_)
 
 
 def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, allow_live: bool = False,
@@ -373,20 +479,25 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     cfg = _preflight(cmd, pc, allow_live, env, dotenv_path, out)
     if cfg is None:
         return EXIT_REFUSED
-    _library()   # settings errors before the first call
+    lib = _library()   # settings errors before the first call
+    fields.reset_not_available(lib.settings.get(V2_SWITCH))
     client = client_factory(cfg)
-    return status_project(client, client, pc, gate, dry_run, now, sleep, out)
+    return status_project(client, client, pc, gate, dry_run, now, sleep, out, lib=lib)
 
 
 def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, now, sleep, out,
-                   rb: Optional[ReadBack] = None, report: Optional[dict] = None) -> int:
+                   rb: Optional[ReadBack] = None, report: Optional[dict] = None, lib=None) -> int:
     """status of one project. reads: the client, or the run's bulk Snapshot (status --all); writes go to client.
     rb: None = read back this project's writes here; else the shared ReadBack of status --all, which the caller
     confirms once for every project (labels then carry the project code).
-    report: filled with gate, light, rows and note for the status --all table."""
+    report: filled with gate, light, rows and note for the status --all table.
+    V5: Lab Scale (safety rule), Sourcing Readiness (SOURCING_WRITES_LIVE), auto-evidence Checklist edits
+    (CHECKLIST_EDITS_LIVE), G1-09, the G3 gate, dev_type, sg_chemist_baseline and the C0-0b chemist-change Note."""
     cmd, report = "status", ({} if report is None else report)
+    lib = lib or _library()
+    settings = lib.settings
     try:
-        st, prob = read_state(reads, pc)
+        st, prob = read_state(reads, pc, extra=True)
     except ClappiaError as ex:
         print(f"{cmd} {pc}: read failed, nothing written: {ex}", file=out)
         report["note"] = f"read failed: {ex}"
@@ -397,8 +508,9 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         return EXIT_REFUSED
     label = st.pm.get(PT_GATE, "")
     current = LABEL_GATES.get(label)
-    if label == GATE_LABELS["G3"] and not any(r.get("gate") == "G3" for r in st.records):
-        # V4.1: no G3 template before V5, so a G3 project (baselined there, or moved on) has nothing to evaluate yet
+    if current == "G3" and not any(r.get("gate") == "G3" for r in st.records):
+        # V4.1: a G3 project without G3 items (baselined there before the V5 template; `baseline` / `open-gate
+        # --gate G3` creates them) has nothing to evaluate yet
         held = split_baselined(st.pm.get(PT_BLOCKERS, ""))[0]
         rows = [("info", f"Project Tracker {st.pt.get('submissionId', '')}",
                  ("G3: baselined, no G3 items yet" if held else "G3: no G3 items yet") + "; nothing written")]
@@ -411,6 +523,15 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
               f"{sorted(k for k in LABEL_GATES if k)} (or empty). Nothing written.", file=out)
         report["note"] = f"{PT_GATE} {label!r}"
         return EXIT_REFUSED
+    if not st.records and not st.pm.get(PT_BLOCKERS, "").strip():
+        # V5: an allow-listed project that has not entered stage-gate yet (no items, sg_blockers empty: never
+        # baselined or injected) is info, not an error; a baselined project without items still fails below
+        rows = [("info", f"Project Tracker {st.pt.get('submissionId', '')}",
+                 "not in stage-gate yet (no checklist items); run baseline first; nothing written")]
+        print(f"{cmd} {pc} (crams): not evaluated", file=out)
+        _render(rows, out, dry_run)
+        report.update(gate=current or "-", light="-", rows=rows)
+        return EXIT_OK
     if not st.records:
         held = split_baselined(st.pm.get(PT_BLOCKERS, ""))[0]
         print(f"{cmd} {pc}: no checklist items found; run {'baseline' if held else 'inject'} first. "
@@ -429,6 +550,16 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         return EXIT_REFUSED
 
     gate = gate or current
+    # V5: sources that close or evidence items (G1-09 at G1, the G3 items at G3); Standard items closed by their
+    # source count as Done from here on, whatever the Checklist record says yet
+    closures = auto_closures(st, gate, out)
+    st.records = apply_closures(st.records, closures)
+    note = planned_chemist_note(st, current, lib) if gate == current else None
+    real_keys = {r.get("idempotency_key") for r in st.records}          # before the planned Note is counted
+    if note is not None and note.idempotency_key not in real_keys:
+        st.records = st.records + [{"gate": note.gate, "item_id": note.item_id, "base_item_id": note.item_id,
+                                    "item_class": "Note", "item_status": "", "source": note.source,
+                                    "superseded": "No", "hard_stop": "No", "idempotency_key": note.idempotency_key}]
     ev = evaluate(st.records, gate)
     if st.passed(gate):
         light, blockers = "Green", PASSED_BLOCKERS
@@ -441,28 +572,38 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         blockers = f"{baselined_text} | {blockers}"
     # V4: a baselined gate has no items and counts as ready, else Clappia would block its hand-off toggle for good
     ready = {g: "Yes" if g in baselined or st.items_closed(g) else "No" for g in READY_FIELD}
-    cleared = next_cleared(st.cleared(), st.passed("G1"), st.passed("G2"))
+    cleared = next_cleared(st.cleared(), st.passed("G1"), st.passed("G2"), st.passed("G3"))
     checkpoint = checkpoint_text(st, current)
     sel_pt = SELECT_FIELDS[PROJECT_TRACKER]
+    shown_gates = ("G1", "G2", "G3") if current == "G3" else ("G1", "G2")
 
     print(f"{cmd} {pc} {gate} (crams): {light}", file=out)
     print(f"  counts:   open_critical={ev['open_critical']}, open_standard={ev['open_standard']}, "
           f"unacked_notes={ev['unacked_notes']}", file=out)
     print(f"  blockers: {blockers}", file=out)
-    for g in ("G1", "G2"):
+    for g in shown_gates:
         state = "passed" if st.passed(g) else "missing: " + ", ".join(st.missing(g))
         items = "baselined" if g in baselined else f"items closed {'Yes' if st.items_closed(g) else 'No'}"
         print(f"  {g}: {items}; {state}", file=out)
     print(f"  stage cleared up to: {cleared}" + ("" if cleared == st.cleared() else f" (was {st.cleared()})"), file=out)
     print(f"  checkpoint: {checkpoint}", file=out)
+    for item_id, c in closures.items():
+        print(f"  evidence {item_id}: " + ("closed by source; " if c.closed else "manual; " if c.manual else "open; ")
+              + (c.evidence or "-"), file=out)
+    for r in st.rd:
+        s = fields.record_status(r)[0] or ""          # the submission status, not a form field (V5.1)
+        if s in RD_STATUS_TEXT:   # E3
+            print(f"  R&D Update {r.get('submissionId', '')}: status {s!r} = {RD_STATUS_TEXT[s]}", file=out)
 
     rows, writer, ts = [], GuardedWriter(client, "engine"), utc_stamp(now())
+    chemist_to = ""          # V5.1: the new chemist once its C0-0b Note exists; sg_chemist_baseline then follows
     upd = "would update" if dry_run else "updated"
     own = rb is None
     rb = read_back(client, pc, sleep, out) if own else rb
 
-    def write(app, rec, wanted, label_, stamp=None) -> bool:
-        """Edit only the fields that differ. True if the record is now as wanted (or nothing to do)."""
+    def write(app, rec, wanted, label_, stamp=None, switch: Optional[str] = None, verb=("update", "updated")) -> bool:
+        """Edit only the fields that differ. True if the record is now as wanted (or nothing to do).
+        switch: a settings switch that must be on for a live write; off, the edit is listed as "would ..." only."""
         sid = rec.get("submissionId", "")
         diff = changed(rec.get("submissionFieldValues") or {}, wanted, MULTI_SELECT.get(app, ()))
         target = f"{label_} {sid}"
@@ -477,8 +618,9 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         except WriteRefused as ex:
             rows.append(("error", target, str(ex)))
             return False
-        if dry_run:
-            rows.append((upd, target, shown))
+        off = switch is not None and not switch_on(settings, switch)
+        if dry_run or off:
+            rows.append((f"would {verb[0]}", target, shown + (f" ({switch} off: not written)" if off else "")))
             return True
         try:
             writer.edit(app, sid, diff)
@@ -488,7 +630,7 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
             else:
                 rows.append(("error", target, str(ex)))
             return False
-        rows.append((upd, target, shown))
+        rows.append((verb[1], target, shown))
         rb.wrote(app, label_ if own else f"{pc} {label_}", sid, diff, MULTI_SELECT.get(app, ()))
         return True
 
@@ -496,14 +638,42 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         rows.append(("skipped", f"Project Tracker {st.pt.get('submissionId', '')}",
                      f"not written (evaluated {gate}; current gate is {current}); Lab Scale and Project Query too"))
     else:
-        pt_wanted = to_payload({PT_GATE: GATE_LABELS[current], "traffic_light": light,
-                                "open_critical": ev["open_critical"], "open_standard": ev["open_standard"],
-                                "unacked_notes": ev["unacked_notes"], "sg_blockers": blockers,
-                                "checkpoint_status": checkpoint,
-                                **{READY_FIELD[g]: v for g, v in ready.items()},
-                                PT_CLEARED: cleared}, sel_pt)
-        write(PROJECT_TRACKER, st.pt, pt_wanted, "Project Tracker", stamp="last_engine_run")
-        _not_written(st, rows)   # V4.1: Lab Scale and Project Query are read, never written (workflow guard)
+        # 1. the chemist-change Note (V5 ticket #4), created before the gate fields that count it
+        if note is not None:
+            items = assign_signers([note], st.pm, lib)
+            probs = item_problems(items)
+            if probs:
+                rows.append(("error", f"Checklist item {note.idempotency_key}", "not created: " + "; ".join(probs)))
+            else:
+                _create_items(writer, items, set(real_keys), dry_run, rows, rb, confirm=False)
+                # V5.1: the baseline follows the chemist only once the Note exists (or would be created)
+                if any(t == f"Checklist item {note.idempotency_key}" and s in ("created", "would create", "skipped")
+                       for s, t, _ in rows):
+                    chemist_to = first_address(st.pm.get("chemist_email", ""))
+        # 2. auto-evidence edits on existing items (CHECKLIST_EDITS_LIVE)
+        for item_id, rec, edit in checklist_edits(st, gate, closures):
+            write(CHECKLIST, rec, to_payload(edit, SELECT_FIELDS[CHECKLIST]),
+                  f"Checklist item {value(rec['submissionFieldValues'].get('idempotency_key'))}",
+                  switch=CHECKLIST_SWITCH, verb=("edit", "edited"))
+        # 3. Project Tracker
+        pt_wanted = {PT_GATE: GATE_LABELS[current], "traffic_light": light,
+                     "open_critical": ev["open_critical"], "open_standard": ev["open_standard"],
+                     "unacked_notes": ev["unacked_notes"], "sg_blockers": blockers,
+                     "checkpoint_status": checkpoint,
+                     **{READY_FIELD[g]: v for g, v in ready.items()},
+                     PT_CLEARED: cleared}
+        pt_wanted.update(fields.RUN.drop("Project Tracker", st.pt, v5_pt_fields(st, current, baselined, chemist_to), out))
+        pt_ok = write(PROJECT_TRACKER, st.pt, to_payload(pt_wanted, sel_pt), "Project Tracker",
+                      stamp="last_engine_run")
+        # 4. Lab Scale (V5 ticket #1) and Sourcing Readiness (addendum A); Project Query is never written
+        if pt_ok:
+            write_lab(st, checkpoint, baselined, settings, write, rows, out)
+            write_sourcing(st, write, rows, out)
+        else:
+            for target in ("Lab Scale", "Sourcing Readiness"):
+                rows.append(("skipped", target, f"Project Tracker not written; {target} left as it is"))
+        rows.append(("info", "Project Query", f"{WORKFLOW_GUARD}; record(s) with {PQ_KEY} {st.pc}: "
+                                              + (", ".join(r.get("submissionId", "") for r in st.query) or "none")))
         if own:
             _confirm(rb, rows)
 
@@ -512,47 +682,211 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
     return EXIT_ERRORS if any(s == "error" for s, _, _ in rows) else EXIT_OK
 
 
-STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, PROJECT_QUERY)
-WRITTEN_APPS = ("Project Tracker", "Lab Scale", "Project Query")
+# ---------------------------------------------------------------- V5 status helpers
+def auto_closures(st: State, gate: str, out) -> dict:
+    """item_id -> evidence.Closure for the items of `gate` that have a source (ticket #2 G1-09, #7 G3)."""
+    if gate == "G1":
+        return {"G1-09": evidence.g1_09(st.pt, st.rd, out)} if any(
+            r.get("base_item_id", r.get("item_id")) == "G1-09" and r.get("gate") == "G1" for r in st.records) else {}
+    if gate == "G3":
+        return evidence.g3_evidence(st.pt, st.pd, st.sr, st.pilot, out)
+    return {}
+
+
+def apply_closures(records: list, closures: dict) -> list:
+    """Checklist records as status counts them with the sources applied (copies; nothing written here):
+    - a Standard item its source closes counts as Done;
+    - G1-09 (ticket #2: closes ONLY when its three conditions hold) counts as open while its source says not done,
+      even if ticked; an N/A decision with a reason stays;
+    - manual sources and Critical items are left as they are (the approver decides)."""
+    out = []
+    for r in records:
+        c = closures.get(r.get("base_item_id", r.get("item_id")))
+        if c is not None and r.get("source") == "Core template" and r.get("item_class") == "Standard" \
+                and r.get("superseded") != "Yes" and r.get("item_status") != "Not applicable":
+            if c.closed is True:
+                r = {**r, "item_status": "Done"}
+            elif c.closed is False and r.get("base_item_id", r.get("item_id")) == "G1-09":
+                r = {**r, "item_status": "Open"}
+        out.append(r)
+    return out
+
+
+def checklist_edits(st: State, gate: str, closures: dict) -> list:
+    """(item_id, raw record, fields) for the auto-evidence edits (ticket #7, G1-09): only on template items; never
+    a value a person entered: evidence_url only while empty, ticked only while empty or "No" (Standard items the
+    source closes), never unticked. Critical items get evidence only."""
+    out = []
+    for r in st.records:
+        iid = r.get("base_item_id", r.get("item_id"))
+        c = closures.get(iid)
+        sid = st.sids.get(r.get("idempotency_key", ""))
+        if c is None or not sid or r.get("gate") != gate or r.get("source") != "Core template" \
+                or r.get("superseded") == "Yes" or not c.evidence or c.evidence == evidence.NOT_BUILT:
+            continue
+        # evidence is never overwritten, so it is written only when final: the source closes a Standard item, or
+        # shows a Critical one ready for the approver (P-4 PDR Approved, GATE-2 reports filled, P-9 >= 3 batches).
+        # Anything else ("no Process Design record", "pdr_status empty") is reported in the run output only.
+        if not (c.closed is True or (r.get("item_class") == "Critical" and c.ready)):
+            continue
+        rec = {"submissionId": sid, "submissionFieldValues": {k: [v] for k, v in r.items()}}
+        edit = {}
+        if not r.get("evidence_url", "").strip():
+            edit["evidence_url"] = c.evidence
+        if r.get("item_class") == "Standard" and c.closed is True and r.get("ticked", "") in ("", "No"):
+            edit["ticked"] = "Yes"
+        if edit:
+            out.append((iid, rec, edit))
+    return out
+
+
+def v5_pt_fields(st: State, current: str, baselined: list, chemist_to: str = "") -> dict:
+    """Project Tracker fields status adds in V5 (addendum A): dev_type (from Project Query dev_fam; "Not sure" or
+    empty: left as it is), sg_g3_ready at G3, sg_chemist_baseline: filled while empty, and set to the new chemist
+    (chemist_to) once the C0-0b Note for the change exists (V5.1, ticket item 4)."""
+    want = {}
+    q = st.query[0] if len(st.query) == 1 else None
+    if q is not None and available("Project Query", q, PQ_DEV_FAM):
+        fam = value(q["submissionFieldValues"].get(PQ_DEV_FAM)).strip()
+        if fam in DEV_TYPES:
+            want[DEV_TYPE] = fam
+    if current == "G3":
+        crit = [r for r in st.records if r.get("gate") == "G3" and r.get("item_class") == "Critical"
+                and r.get("superseded") != "Yes"]
+        done = "G3" in baselined or st.cleared() == "Campaign" or (bool(crit) and all(is_closed(r) for r in crit))
+        want[G3_READY] = "Yes" if done else "No"
+    chemist = first_address(st.pm.get("chemist_email", ""))
+    if chemist_to:
+        want[CHEMIST_BASELINE] = chemist_to
+    elif chemist and not st.pm.get(CHEMIST_BASELINE, "").strip():
+        want[CHEMIST_BASELINE] = chemist
+    return want
+
+
+def planned_chemist_note(st: State, current: str, lib) -> Optional[Item]:
+    """V5 ticket #4: the C0-0b Note when chemist_email differs from sg_chemist_baseline (None: no change, the first
+    run, or the field is not available yet). One per change: its key carries the new email."""
+    if not available("Project Tracker", st.pt, CHEMIST_BASELINE):
+        return None
+    base = first_address(st.pm.get(CHEMIST_BASELINE, ""))
+    now_ = first_address(st.pm.get("chemist_email", ""))
+    if not base or not now_ or base.casefold() == now_.casefold():
+        return None
+    return chemist_changed_item(st.pc, current, base, now_)
+
+
+def l8_ok(st: State, baselined: list) -> str:
+    """Lab Scale sg_l8_ok (V5 ticket #1): "Yes" when L-8 is decided Approve / Approve with conditions (and signed).
+    A project past G2 (G2 baselined or its stage cleared) has no L-8 item: "Yes"."""
+    if "G2" in baselined or STAGE_RANK.get(st.cleared(), 1) >= STAGE_RANK[CLEARED_BY_GATE["G2"]]:
+        return "Yes"
+    for r in st.records:
+        if r.get("base_item_id", r.get("item_id")) == "L-8" and r.get("superseded") != "Yes":
+            if r.get("decision", "") in APPROVED and r.get("approver_signature", "").strip():
+                return "Yes"
+    return "No"
+
+
+def write_lab(st: State, checkpoint: str, baselined: list, settings: dict, write, rows, out) -> None:
+    """Lab Scale (V5 ticket #1): sg_enabled, checkpoint_status, sg_l8_ok, only what changed. Until Lab Scale v2 is
+    live (LABSCALE_FIRE_ONCE_LIVE), a record is written only if send_to_pd <> "Yes" and order_plac and rm_deliver
+    are empty; otherwise its workflow would re-fire, and it is skipped. V5.1: send_to_su = "Yes" is always skipped
+    (branches if / if_6 recreate the Supply task on every edit; no fire-once flag)."""
+    target = "Lab Scale"
+    if not st.lab:
+        rows.append(("info", target, f"no Lab Scale record with {LS_KEY} {st.pc}; not written"))
+        return
+    if len(st.lab) > 1:
+        rows.append(("error", target, f"{len(st.lab)} Lab Scale records for {st.pc}; fix duplicates by hand"))
+        return
+    rec = st.lab[0]
+    if rfv(rec).get(LS_SEND_TO_SUPPLY, "").strip() == "Yes":           # V5.1: whatever LABSCALE_FIRE_ONCE_LIVE says
+        rows.append(("skipped", f"{target} {rec.get('submissionId', '')}", f"{LS_SUPPLY_TEXT}; not written"))
+        return
+    why = "" if switch_on(settings, LS_SWITCH) else labscale_refire(rec)
+    if why:
+        rows.append(("skipped", f"{target} {rec.get('submissionId', '')}", f"{LS_REFIRE_TEXT} ({why}); not written"))
+        return
+    wanted = fields.RUN.drop(target, rec, {"sg_enabled": "Yes", "checkpoint_status": checkpoint,
+                                           LS_L8: l8_ok(st, baselined)}, out)
+    if wanted:
+        write(LAB_SCALE, rec, to_payload(wanted, SELECT_FIELDS[LAB_SCALE]), target)
+
+
+def write_sourcing(st: State, write, rows, out) -> None:
+    """Sourcing Readiness (addendum A): sr_lines_pass and sr_ready_lab / _pilot / _comm from the RM lines, one record
+    per project. Live only with SOURCING_WRITES_LIVE."""
+    target = "Sourcing Readiness"
+    if not st.sr:
+        rows.append(("info", target, f"no Sourcing Readiness record with {SR_KEY} {st.pc}; not written"))
+        return
+    if len(st.sr) > 1:
+        rows.append(("skipped", target, f"{len(st.sr)} Sourcing Readiness records for {st.pc}; expected 1, "
+                                        "not written"))
+        return
+    rec = st.sr[0]
+    s = evidence.sourcing(rec, out)
+    wanted = fields.RUN.drop(target, rec, s.wanted(), out) if s else {}
+    if not wanted:
+        rows.append(("info", f"{target} {rec.get('submissionId', '')}", "fields not available yet; not written"))
+        return
+    write(SOURCING, rec, to_payload(wanted, SELECT_FIELDS[SOURCING]), target, switch=SOURCING_SWITCH)
+
+
+STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, PROJECT_QUERY, SOURCING)   # read for every project
+# V5: read on first use, only when a project needs them (R&D Update: G1; Process Design, 4. Pilot: G3 with items)
+STATUS_APPS_LAZY = (RD_UPDATE, PROCESS_DESIGN, PILOT)
+WRITTEN_STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, SOURCING)
+WRITTEN_APPS = ("Project Tracker", "Lab Scale", "Project Query", "Sourcing Readiness", "Checklist")
 RESULT = {EXIT_OK: "ok", EXIT_REFUSED: "refused", EXIT_ERRORS: "error"}
 FIELD_NAME = re.compile(r"(?:^|, )([A-Za-z_@][\w@]*)=")   # the field=value pairs of a write row
 
 
 def app_cell(rows: list, app: str) -> str:
-    """What status does (or would do) to one app of one project, for the status --all table."""
-    for s, t, d in rows:
-        if t == app or t.startswith(app + " "):
-            if s in ("would update", "updated"):   # count field names: values (sg_blockers) hold commas
-                return f"{s} ({len(FIELD_NAME.findall(d))} field(s))"
-            if s == "skipped" and d == "no change":
-                return "no change"
-            if s == "info":
-                return "info: " + ("workflow guard" if WORKFLOW_GUARD in d else
-                                   "no G3 items yet" if "no G3 items yet" in d else
-                                   "no record" if d.startswith("no ") else d.split(";")[0])
-            return s
+    """What status does (or would do) to one app of one project, for the status --all table. Several rows for one
+    app (Checklist items) are counted per status: "would edit 3"."""
+    mine = [(s, t, d) for s, t, d in rows if t == app or t.startswith(app + " ")]
+    if len(mine) > 1:
+        n = {}
+        for s, _, _ in mine:
+            n[s] = n.get(s, 0) + 1
+        return ", ".join(f"{s} {k}" for s, k in n.items())
+    for s, t, d in mine:
+        if s in ("would update", "updated"):   # count field names: values (sg_blockers) hold commas
+            off = " off" if "off: not written" in d else ""
+            return f"{s} ({len(FIELD_NAME.findall(d))} field(s)){off}"
+        if s == "skipped" and d == "no change":
+            return "no change"
+        if s == "skipped" and d.startswith(LS_REFIRE_TEXT):
+            return "skipped: would re-fire"
+        if s == "info":
+            return "info: " + ("workflow guard" if WORKFLOW_GUARD in d else
+                               "no G3 items yet" if "no G3 items yet" in d else
+                               "not in stage-gate yet" if d.startswith("not in stage-gate yet") else
+                               "no record" if d.startswith("no ") else d.split(";")[0])
+        return s
     return "-"
 
 
 def status_table(reports: dict, result: dict, out) -> None:
-    """One line per project: gate, light and what happens to each written app."""
+    """One line per project: gate, light and what happens to each app status reads or writes."""
     w = 24
-    print(f"\n{'project':9} {'gate':4} {'light':6} {'Project Tracker':{w}} {'Lab Scale':{w}} {'Project Query':{w}} "
-          "result", file=out)
+    head = " ".join(f"{a:{w}}" for a in WRITTEN_APPS)
+    print(f"\n{'project':9} {'gate':4} {'light':6} {head} result", file=out)
     for pc, r in reports.items():
-        cells = [app_cell(r.get("rows", []), a) for a in WRITTEN_APPS]
+        cells = " ".join(f"{app_cell(r.get('rows', []), a):{w}}" for a in WRITTEN_APPS)
         note = f"  {r['note']}" if r.get("note") else ""
-        print(f"{pc:9} {r.get('gate', '-'):4} {r.get('light', '-'):6} {cells[0]:{w}} {cells[1]:{w}} {cells[2]:{w}} "
-              f"{RESULT[result[pc]]}{note}", file=out)
+        print(f"{pc:9} {r.get('gate', '-'):4} {r.get('light', '-'):6} {cells} {RESULT[result[pc]]}{note}", file=out)
 
 
 def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                    client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
                    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                    sleep: Callable[[float], None] = time.sleep) -> int:
-    """status for every project on data/sg_allowlist.txt (V4.1, API quota): the four apps are read once each with
-    an OR filter on the allow-listed codes, every project is evaluated as `status --project` would (same checks,
-    sg_enabled = Yes included; writes only the fields that differ), then each written app is read back once."""
+    """status for every project on data/sg_allowlist.txt (V4.1, API quota): each app is read once with an OR filter
+    on the allow-listed codes (V5: R&D Update, Process Design and 4. Pilot only if a project needs them), every
+    project is evaluated as `status --project` would (same checks, sg_enabled = Yes included; writes only the fields
+    that differ), then each written app is read back once."""
     out, cmd = _out(out), "status --all"
     cfg = load_config(env, dotenv_path)
     if not guard_enabled(cfg, cmd, out):
@@ -565,7 +899,8 @@ def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_pat
     if missing:
         print(f"Missing config for a live run: {', '.join(missing)}. Nothing done.", file=out)
         return EXIT_REFUSED
-    _library()   # settings errors before the first call
+    lib = _library()   # settings errors before the first call
+    fields.reset_not_available(lib.settings.get(V2_SWITCH))
     client = client_factory(cfg)
     snap = Snapshot(client, codes)
     print(f"{cmd} (crams): {len(codes)} allow-listed project(s){', DRY RUN, read only' if dry_run else ''}",
@@ -575,12 +910,13 @@ def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_pat
     except ClappiaError as ex:
         print(f"{cmd}: read failed, nothing written: {ex}", file=out)
         return EXIT_ERRORS
-    rb = ReadBack({app: (lambda app=app: snap.reload(app)) for app in STATUS_APPS}, changed, sleep, out)
+    rb = ReadBack({app: (lambda app=app: snap.reload(app)) for app in WRITTEN_STATUS_APPS}, changed, sleep, out)
     result, reports = {}, {}
     for pc in codes:
         print(f"\n--- {pc}", file=out)
         reports[pc] = {}
-        result[pc] = status_project(snap, client, pc, None, dry_run, now, sleep, out, rb=rb, report=reports[pc])
+        result[pc] = status_project(snap, client, pc, None, dry_run, now, sleep, out, rb=rb, report=reports[pc],
+                                    lib=lib)
     unseen = rb.confirm() if rb.pending else None
     if unseen:
         print(f"\nread-back: error -- {unseen}", file=out)
@@ -595,14 +931,6 @@ def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_pat
 
 WORKFLOW_GUARD_TEXT = "workflow guard"
 WORKFLOW_GUARD = f"not written ({WORKFLOW_GUARD_TEXT})"
-
-
-def _not_written(st: State, rows) -> None:
-    """V4.1: status still READS Lab Scale (ownership, the G1 hand-over) and Project Query, but writes neither:
-    their edit workflows run on every save (profiles.WORKFLOW_GUARDED). One info row each, with what was found."""
-    for target, records, key in (("Lab Scale", st.lab, LS_KEY), ("Project Query", st.query, PQ_KEY)):
-        found = ", ".join(r.get("submissionId", "") for r in records) or "none"
-        rows.append(("info", target, f"{WORKFLOW_GUARD}; record(s) with {key} {st.pc}: {found}"))
 
 
 # ---------------------------------------------------------------- carry-forward (V3.2)
@@ -701,8 +1029,10 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
                   dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                   client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
                   sleep: Callable[[float], None] = time.sleep) -> int:
-    """Open G2: create the G2 core items from the live Project Tracker record and the carry-forward items from
-    G1 conditions, then sg_current_gate."""
+    """Open G2 or G3 (V5): create the gate's core items from the live Project Tracker record and the carry-forward
+    items from the previous gate's conditions, then sg_current_gate. V5: a G2 Familiarization project skips the items
+    in data/g2_familiarization.yaml; opening G3 on a project whose pilot has started (pilot_ini_1 filled) writes
+    checkpoint_status "Yes — pilot already started (baselined)" in the same edit (addendum C)."""
     out, cmd, pc = _out(out), "open-gate", project or ""
     spec = SUPPORTED_OPEN.get(gate)
     if spec is None:
@@ -735,7 +1065,8 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
         for m in st.missing(prev):
             print(f"  missing: {m}", file=out)
         return EXIT_REFUSED
-    core = assign_signers(build_core_items(st.pm, lib, gate), st.pm, lib)
+    built, dropped = core_items(st.pm, lib, gate)
+    core = assign_signers(built, st.pm, lib)
     carried, notes = carry_forward_items(st.records, pc, gate)
     items = core + carried
     problems = unsigned(items)
@@ -745,13 +1076,18 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
 
     print(f"{cmd} {pc} {gate} (crams): {len(core)} core items, {len(carried)} carry-forward item(s); {prev} "
           + ("passed" if passed else "precondition SKIPPED (--skip-precondition)"), file=out)
+    if dropped:
+        print(f"  Familiarization: {len(dropped)} G2 item(s) not created ({', '.join(dropped)})", file=out)
     for n in notes:
         print(f"  note: {n}", file=out)
     rows = []
     writer, rb = GuardedWriter(client, "engine"), read_back(client, pc, sleep, out)
     existing = {r.get("idempotency_key") for r in st.records}
     target = f"Project Tracker {st.pt.get('submissionId', '')}"
-    wanted = to_payload({PT_GATE: GATE_LABELS[gate]}, SELECT_FIELDS[PROJECT_TRACKER])
+    pt_wanted = {PT_GATE: GATE_LABELS[gate]}
+    if gate == "G3" and pilot_started(st.pt) and not st.pm.get("checkpoint_status", "").startswith("Yes"):
+        pt_wanted["checkpoint_status"] = PILOT_STARTED_BASELINED     # else the record can no longer be saved
+    wanted = to_payload(pt_wanted, SELECT_FIELDS[PROJECT_TRACKER])
     try:
         writer.check("edit", PROJECT_TRACKER, wanted)
         visible = _create_items(writer, items, existing, dry_run, rows, rb)
@@ -770,7 +1106,10 @@ def run_open_gate(project: str, gate: str, dry_run: bool = False, allow_live: bo
     elif not diff:
         rows.append(("skipped", target, f"{PT_GATE} already {GATE_LABELS[gate]}"))
     else:
-        detail = f"{PT_GATE} {st.pm.get(PT_GATE, '')!r} -> {GATE_LABELS[gate]!r}"
+        detail = (f"{PT_GATE} {st.pm.get(PT_GATE, '')!r} -> {GATE_LABELS[gate]!r}" if PT_GATE in diff
+                  else f"{PT_GATE} already {GATE_LABELS[gate]}")
+        if "checkpoint_status" in diff:
+            detail += f"; checkpoint_status -> {PILOT_STARTED_BASELINED!r} (pilot already started)"
         if dry_run:
             rows.append(("would update", target, detail))
         else:

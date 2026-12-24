@@ -145,7 +145,8 @@ def test_non_pilot_second_chemist_refused(tmp_path):
 # ---------------------------------------------------------------- 2. checkpoint ("Must close before")
 def test_checkpoint_labels():
     assert CHECKPOINT_LABELS == {"pre_experiment": "Before first experiment", "pre_coa": "Before sample CoA",
-                                 "gate": "Before gate decision"}
+                                 "gate": "Before gate decision",
+                                 "pre_pilot": "Before pilot start"}   # V5: G3 (crams only; G3 is never injected)
     assert "checkpoint" in LIB.settings["select_fields"]["gate_items"]
 
 

@@ -4,14 +4,17 @@ For each project code (data/sg_allowlist.txt, or a --codes subset of it) the Pro
 current_st_2 gives the start point (profiles.START_POINTS): current gate, stage cleared, and which earlier gates
 are "baselined" (no checklist items; named in sg_blockers, kept there by `status`; ready = Yes, so Clappia never
 blocks their hand-off toggle). Only the current gate's
-checklist is created, with the same items as inject (G1) and open-gate (G2). G3 has no template before V5.
+checklist is created, with the same items as inject (G1) and open-gate (G2, G3). V5: Pilot Batch projects get the
+G3 template (data/g3_core.yaml); a G2 Familiarization project (Project Query dev_fam) skips the items in
+data/g2_familiarization.yaml; Campaign projects have G3 passed (sg_g3_ready = Yes) and get no items. v2 fields
+(dev_type, sg_g3_ready, sg_chemist_baseline) are written only once they exist in the live app.
 
 Dry run unless live=True. The allow-list is the only project guard: sg_enabled is shown, not required, because a
 project must be baselined BEFORE it is switched on (the Clappia stage check would otherwise block its saves).
 
 Roles (V4.1, signoff.py): empty Project Tracker role fields are filled from data/crams_roles.yaml, create-only (a
 field that holds a value is never overwritten). An empty chemist_email gets the top ELN author (eln.py); when the
-script fills it, a C0-0 "Confirm chemist" Note asks the R&D lead to confirm or change it. G3 projects have no
+script fills it, a C0-0 "Confirm chemist" Note asks the R&D lead to confirm or change it. Campaign projects have no
 checklist to carry that Note, so their ELN suggestion is shown, not written.
 Items get owner_email / approver_email = the role's Clappia signer and done_by = the person who does the work.
 
@@ -42,16 +45,18 @@ from typing import Callable, Optional
 
 from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
-from stagegate.crams import (_create_items, _library, _out, carry_forward_items, engine_project, gate_of,
-                             inject_items, signed_records)
+from stagegate import fields
+from stagegate.crams import (PILOT_STARTED_BASELINED, V2_SWITCH, _create_items, _library, _out, carry_forward_items, core_items,
+                             engine_project, gate_of, inject_items, pilot_started, signed_records)
 from stagegate.eln import ElnClient, ElnError, base_url, load_authors, pick_chemist
-from stagegate.engine import build_core_items
+from stagegate.fields import available
 from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, guard_enabled, load_config, to_payload
 from stagegate.readback import TARGET, ReadBack, unseen_text
-from stagegate.profiles import (BASELINE_ROLE_FILLS, BASELINED, CHECKLIST, GATE_LABELS, PROJECT_TRACKER, PT_BLOCKERS,
+from stagegate.profiles import (BASELINE_ROLE_FILLS, BASELINED, CHECKLIST, CHEMIST_BASELINE, CREATE_ONLY, DEV_TYPE, DEV_TYPES, G3_READY,
+                                GATE_LABELS, PQ_DEV_FAM, PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER, PT_BLOCKERS,
                                 PT_CATEGORY, PT_CLEARED, PT_GATE, PT_KEY, PT_SWITCH, READY_FIELD, SELECT_FIELDS,
                                 START_POINTS, GuardedWriter, StartPoint, WriteRefused, changed, fill_problems,
-                                load_allowlist, read_codes, rfv, split_baselined)
+                                load_allowlist, read_codes, rfv, split_baselined, value)
 from stagegate.risks import RiskShapeError, copies
 from stagegate.signoff import (CONFIRM_CHEMIST, REPORT_ROLES, assign_signers, confirm_chemist_item, display_name,
                                first_address, item_problems, load_roles, load_signers, resolve)
@@ -104,7 +109,7 @@ def chemist_for(pc: str, pm: dict, start: StartPoint, ctx: Context) -> tuple:
     desc = (f"ELN: {display_name(s.email, ctx.roles)} {s.email} = {s.username}, {s.n} experiment(s), "
             f"{s.recent} in the last 60 days, last {s.last}")
     if not start.checklist:
-        return None, f"{desc}; not written ({start.gate}: no checklist to confirm it)"
+        return None, f"{desc}; not written ({start.cleared}: no checklist to confirm it)"
     return s, desc
 
 
@@ -128,6 +133,7 @@ class Plan:
     roles: list = dataclasses.field(default_factory=list)    # signoff.Signoff per REPORT_ROLES
     chemist: str = ""                                        # chemist source, as reported
     resume: bool = False                                     # finishing a half-finished baseline (V4.1)
+    unavailable: list = dataclasses.field(default_factory=list)   # V5: v2 fields not in the live app yet
 
     @property
     def confirm_chemist(self) -> bool:
@@ -214,18 +220,22 @@ def plan_project(client, pc: str, ctx: Context) -> Plan:
 
     fills = role_fills(pc, pm, ctx.roles)
     suggestion, p.chemist = chemist_for(pc, pm, start, ctx)
+    fam = dev_type_of(client, pc)          # V5 addendum A: Project Query dev_fam -> dev_type
 
     def build(chemist) -> tuple:
         """(project as filled, every checklist item of the start gate, notes)."""
-        pm2 = {**pm, **fills, **({CHEMIST_FIELD: chemist.email} if chemist else {})}
+        pm2 = {**pm, **fills, **({CHEMIST_FIELD: chemist.email} if chemist else {}), **({DEV_TYPE: fam} if fam else {})}
         items, notes = [], []
         if start.checklist:
             if start.gate == "G1":
                 items, _, notes = inject_items(rec, pm2, pc, lib)
             else:
-                items = build_core_items(pm2, lib, start.gate) + carry_forward_items(records, pc, start.gate)[0]
+                core, dropped = core_items(pm2, lib, start.gate)
+                items = core + carry_forward_items(records, pc, start.gate)[0]
+                if dropped:
+                    notes = [f"Familiarization: {len(dropped)} G2 item(s) not created ({', '.join(dropped)})"]
                 if copies(stored):
-                    notes = ["kickoff risks are not turned into items at this gate"]
+                    notes = notes + ["kickoff risks are not turned into items at this gate"]
             if chemist:
                 items.append(confirm_chemist_item(pc, start.gate, display_name(chemist.email, ctx.roles),
                                                   chemist.n, chemist.last))
@@ -264,8 +274,36 @@ def plan_project(client, pc: str, ctx: Context) -> Plan:
     if start.gate in READY_FIELD and (p.items or not p.ready[start.gate]):
         p.ready[start.gate] = "No"
     wanted.update({READY_FIELD[g]: v for g, v in p.ready.items()})   # to_payload drops a blank
+    # V5 (addendum A, C): v2 Project Tracker fields, each only if the live app has it already
+    v2 = {}
+    if fam:
+        v2[DEV_TYPE] = fam
+    if start.gate == "G3":
+        cur = pm.get(G3_READY, "")
+        # Campaign: G3 already passed; Pilot Batch: No while items are missing or nothing is recorded yet
+        v2[G3_READY] = "Yes" if not start.checklist else ("No" if p.items or not cur else cur)
+        if pilot_started(rec) and not pm.get("checkpoint_status", "").startswith("Yes"):
+            v2["checkpoint_status"] = PILOT_STARTED_BASELINED    # else sg_pilot_start_guard blocks every save
+    chemist = first_address(pm2.get(CHEMIST_FIELD, ""))
+    if chemist and not pm.get(CHEMIST_BASELINE, "").strip():
+        v2[CHEMIST_BASELINE] = chemist                          # write once, never overwritten (CREATE_ONLY)
+    for f, v in v2.items():
+        if available("Project Tracker", rec, f):
+            wanted[f] = v
+        else:
+            p.unavailable.append(f)
     p.fields = changed(stored, to_payload(wanted, SELECT_FIELDS[PROJECT_TRACKER]))
     return p
+
+
+def dev_type_of(client, pc: str) -> str:
+    """Project Tracker dev_type from the project's one Project Query record (dev_fam "Development" or
+    "Familiarization"; "Not sure", empty, missing field or not exactly one record: "")."""
+    q = client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc})
+    if len(q) != 1 or not available("Project Query", q[0], PQ_DEV_FAM):
+        return ""
+    fam = value(q[0]["submissionFieldValues"].get(PQ_DEV_FAM)).strip()
+    return fam if fam in DEV_TYPES else ""
 
 
 # ---------------------------------------------------------------- write
@@ -331,7 +369,7 @@ def apply_all(client, snap: Snapshot, plans: list, sleep, out) -> dict:
         else:
             edits.append(p)
     reread = None
-    if any(set(p.fields) & BASELINE_ROLE_FILLS for p in edits):   # create-only: one fresh read for all of them
+    if any(set(p.fields) & CREATE_ONLY for p in edits):   # create-only: one fresh read for all of them
         try:
             snap.reload(PROJECT_TRACKER)
         except ClappiaError as ex:
@@ -339,7 +377,7 @@ def apply_all(client, snap: Snapshot, plans: list, sleep, out) -> dict:
     written = Counter()
     for p in edits:
         target = f"Project Tracker {p.sid}"
-        if set(p.fields) & BASELINE_ROLE_FILLS:      # never overwrite a value set since the plan
+        if set(p.fields) & CREATE_ONLY:              # never overwrite a value set since the plan
             if reread is not None:
                 rows[p.pc].append(("error", target, f"not written: Project Tracker re-read failed: {reread}; re-run"))
                 continue
@@ -386,7 +424,8 @@ def report_plan(p: Plan, out) -> None:
     print(f"  chemist: {p.chemist}", file=out)
     print(f"  role fields to fill: {_shown(p.fills) or 'none'}", file=out)
     if not s.checklist:
-        print(f"  items to create: 0 (no {s.gate} template before V5)", file=out)
+        print(f"  items to create: 0 (no checklist at this start point: {s.gate} already passed, cleared "
+              f"{s.cleared})", file=out)
     elif p.held:
         print(f"  items to create: 0; HELD: {_ids(p.items)}", file=out)
         for h in p.held:
@@ -396,6 +435,8 @@ def report_plan(p: Plan, out) -> None:
     for n in p.notes:
         print(f"  note: {n}", file=out)
     print("  " + " | ".join(f"{g.lower()}_ready={v or '(blank)'}" for g, v in p.ready.items()), file=out)
+    for f in p.unavailable:
+        fields.RUN.note("Project Tracker", f, out)
     print(f"  gate fields: {_shown(p.fields) or 'no change'}", file=out)
 
 
@@ -469,13 +510,14 @@ def run_baseline(live: bool = False, codes_file: Optional[str] = None, env: Opti
 
     eln = eln or ElnClient(base_url(env))
     ctx = Context(_library(), load_roles(), signers, eln, load_authors(), today or date.today())
+    fields.reset_not_available(ctx.lib.settings.get(V2_SWITCH))
     client = client_factory(cfg)
     snap = Snapshot(client, [pc for pc in codes if pc in allowed])
     print(f"{cmd} (crams): {len(codes)} project(s), {'LIVE' if live else 'DRY RUN, read only'}; "
           f"ELN {eln.base}", file=out)
     read_error = ""
     try:
-        snap.load(PROJECT_TRACKER, CHECKLIST)      # each app once, for every project of the run
+        snap.load(PROJECT_TRACKER, CHECKLIST, PROJECT_QUERY)   # each app once, for every project (V5: + dev_fam)
     except ClappiaError as ex:
         read_error = str(ex)
     plans, rows = [], []

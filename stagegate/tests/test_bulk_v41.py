@@ -10,7 +10,7 @@ from stagegate.bulk import OR_MAX, Snapshot
 from stagegate.clappia import FALLBACK_PAGE_SIZE, PAGE_SIZE, ClappiaClient, ClappiaError, Config
 from stagegate.cli import main as cli_main
 from stagegate.inject import EXIT_ERRORS, EXIT_OK
-from stagegate.profiles import CHECKLIST, LAB_SCALE, PROJECT_QUERY, PROJECT_TRACKER
+from stagegate.profiles import CHECKLIST, LAB_SCALE, PROJECT_QUERY, PROJECT_TRACKER, SOURCING
 from test_baseline_v4 import enabled, project, pt, run, world  # noqa: F401  (world is a fixture)
 from test_readback_v33 import Lagging
 
@@ -125,23 +125,24 @@ def twenty(world):
     return world(*[project(pc, "Lab Sample" if n < 15 else "Pilot Batch") for n, pc in enumerate(CODES)])
 
 
-def test_baseline_dry_run_of_20_projects_makes_2_calls(world):
+def test_baseline_dry_run_of_20_projects_makes_3_calls(world):
     fake = twenty(world)
     code, out, _ = run(fake, live=False)
-    assert code == EXIT_OK and len(fake.calls) == 2 and fake.writes() == []
-    assert {b["appId"] for b in reads(fake)} == {PROJECT_TRACKER, CHECKLIST}
+    assert code == EXIT_OK and len(fake.calls) == 3 and fake.writes() == []
+    assert {b["appId"] for b in reads(fake)} == {PROJECT_TRACKER, CHECKLIST, PROJECT_QUERY}   # V5: + dev_fam
     assert "  G2: 15 project(s), 255 item(s) to create" in out
+    assert "  G3: 5 project(s), 55 item(s) to create" in out                                     # V5: G3 template
 
 
 def test_baseline_live_of_20_projects_reads_each_app_once_per_pass(world):
     fake = twenty(world)
     code, out, _ = run(fake)
-    assert code == EXIT_OK and len(fake.creates(CHECKLIST)) == 255 and len(fake.edits(PROJECT_TRACKER)) == 20
-    # 2 plan reads + 255 creates + 1 Checklist read-back + 20 edits + 1 Project Tracker read-back
-    assert len(fake.calls) == 2 + 255 + 1 + 20 + 1 == 279
+    assert code == EXIT_OK and len(fake.creates(CHECKLIST)) == 310 and len(fake.edits(PROJECT_TRACKER)) == 20
+    # 3 plan reads + 255 G2 + 55 G3 creates + 1 Checklist read-back + 20 edits + 1 Project Tracker read-back
+    assert len(fake.calls) == 3 + 310 + 1 + 20 + 1 == 335
     n = len(fake.calls)
-    code, out, _ = run(fake)                                     # re-run, nothing changed: 2 reads, 0 writes
-    assert code == EXIT_OK and len(fake.calls) - n == 2 and len(fake.writes()) == 275
+    code, out, _ = run(fake)                                     # re-run, nothing changed: 3 reads, 0 writes
+    assert code == EXIT_OK and len(fake.calls) - n == 3 and len(fake.writes()) == 330
 
 
 def test_baseline_with_role_fills_rereads_project_tracker_once(world):
@@ -154,7 +155,7 @@ def test_baseline_with_role_fills_rereads_project_tracker_once(world):
 def test_lagging_index_costs_one_read_per_pass_not_per_project(world):
     fake = twenty(world)
     code, out, waits = run(fake, transport=Lagging(fake, 1))
-    assert code == EXIT_OK and waits == [2, 2] and len(reads(fake)) == 2 + 2 + 2
+    assert code == EXIT_OK and waits == [2, 2] and len(reads(fake)) == 3 + 2 + 2
 
 
 def test_records_the_server_returns_outside_the_run_are_never_written(world):
@@ -210,15 +211,16 @@ def status_all(fake, transport=None, dry_run=False):
     return code, out.getvalue()
 
 
-def test_status_all_reads_the_four_apps_once_and_matches_status_project(world):
+def test_status_all_reads_each_app_once_and_matches_status_project(world):
     a, b = baselined(world, CODES[:5]), baselined(world, CODES[:5])
     n = len(a.calls)
     code, out = status_all(a)
     calls = a.calls[n:]
     gets = [bd["appId"] for p, bd in calls if p.endswith("getSubmissions")]
     assert code == EXIT_OK and gets.count(LAB_SCALE) == 1 and gets.count(PROJECT_QUERY) == 1
+    assert gets.count(SOURCING) == 1                                         # V5: Sourcing Readiness
     assert gets.count(PROJECT_TRACKER) == 2 and gets.count(CHECKLIST) == 1   # read + the one read-back
-    assert len(calls) == 4 + 5 + 1 and "summary: ok=5, refused=0, error=0" in out
+    assert len(calls) == 5 + 5 + 1 and "summary: ok=5, refused=0, error=0" in out
     for pc in CODES[:5]:
         tc.call(crams.run_status, b, pc)
     skip = {"last_engine_run"}
@@ -226,8 +228,8 @@ def test_status_all_reads_the_four_apps_once_and_matches_status_project(world):
         assert {k: v for k, v in pt(a, pc).items() if k not in skip} == {k: v for k, v in pt(b, pc).items()
                                                                           if k not in skip}
     n = len(a.calls)
-    code, out = status_all(a)                                   # nothing changed: 4 reads, no write
-    assert code == EXIT_OK and len(a.calls) - n == 4
+    code, out = status_all(a)                                   # nothing changed: 5 reads, no write
+    assert code == EXIT_OK and len(a.calls) - n == 5
 
 
 def test_status_all_keeps_the_sg_enabled_check(world):
@@ -251,12 +253,14 @@ def test_status_all_unseen_write_is_an_error(world):
     assert code == EXIT_ERRORS and "read-back failed" in out and "P01 Project Tracker PT-P01" in out
 
 
-def test_status_project_still_makes_four_reads(world):
+def test_status_project_makes_five_reads_at_g2(world):
+    """PT, Checklist, Lab Scale, Project Query + V5 Sourcing Readiness (R&D Update only at G1, Process Design and
+    4. Pilot only at G3)."""
     fake = baselined(world, ["P1"])
     tc.call(crams.run_status, fake, "P1")
     n = len(fake.calls)
     tc.call(crams.run_status, fake, "P1")
-    assert len(fake.calls) - n == 4
+    assert len(fake.calls) - n == 5
 
 
 @pytest.mark.parametrize("argv", [["status", "--all"], ["status", "--profile", "crams", "--all", "--project", "X"],
@@ -276,8 +280,8 @@ def test_cli_all_dispatches(monkeypatch, capsys):
 
 # ---------------------------------------------------------------- V4.1: G3 and missing linked records are info
 def mixed(world):
-    """P01, P02 at G2 (17 items each), P03 at G3 (baselined, no items); no Lab Scale or Project Query records."""
-    fake = world(project("P01", "Lab Sample"), project("P02", "Lab Sample"), project("P03", "Pilot Batch"))
+    """P01, P02 at G2 (17 items each), P03 at G3 (Campaign start: G3 passed, no G3 items); no Lab Scale or Project Query records."""
+    fake = world(project("P01", "Lab Sample"), project("P02", "Lab Sample"), project("P03", "Campaign"))
     run(fake)
     for pc in ("P01", "P02", "P03"):
         enabled(fake, pc)
@@ -307,23 +311,26 @@ def test_g3_still_needs_sg_enabled(world):
     assert code == 2 and "does not have sg_enabled = Yes" in out
 
 
-def test_lab_scale_and_project_query_are_read_never_written(world):
+def test_project_query_is_never_written_and_missing_records_are_info(world):
     fake = mixed(world)
     code, out = tc.call(crams.run_status, fake, "P01")          # no records: info, exit 0
     assert code == EXIT_OK and fake.edits(LAB_SCALE) == fake.edits(PROJECT_QUERY) == []
-    assert "info         Lab Scale  -- not written (workflow guard); record(s) with project_fo P01: none" in out
+    assert "info         Lab Scale  -- no Lab Scale record with project_fo P01; not written" in out
     assert "info         Project Query  -- not written (workflow guard); record(s) with project_co P01: none" in out
-    assert "error=0, info=2" in out
+    assert "error=0, info=3" in out                                # + Sourcing Readiness (V5)
 
 
-def test_found_records_are_listed_and_still_not_written(world):
+def test_lab_scale_is_written_project_query_is_listed_only(world):
+    """V5 ticket #1: Lab Scale is written again (changed values only, safety rule); Project Query stays guarded."""
     fake = mixed(world)
     for sid in ("PQ-A", "PQ-B"):
         fake.seed(PROJECT_QUERY, {"project_co": "P01", "current_st_2": "Lab Sample"}, sid)
     fake.seed(LAB_SCALE, {"project_fo": "P01", "sg_enabled": "No"}, "LS-P01")
     code, out = tc.call(crams.run_status, fake, "P01")
-    assert code == EXIT_OK and fake.edits(LAB_SCALE) == fake.edits(PROJECT_QUERY) == []
-    assert "record(s) with project_co P01: PQ-A, PQ-B" in out and "record(s) with project_fo P01: LS-P01" in out
+    assert code == EXIT_OK and fake.edits(PROJECT_QUERY) == []
+    [e] = fake.edits(LAB_SCALE)                 # checkpoint_status / sg_l8_ok are v1: missing from the record = empty
+    assert e["data"]["sg_enabled"] == ["Yes"] and set(e["data"]) == {"sg_enabled", "checkpoint_status", "sg_l8_ok"}
+    assert "record(s) with project_co P01: PQ-A, PQ-B" in out and "note: Lab Scale" not in out
 
 
 def table(out):
@@ -336,11 +343,13 @@ def test_status_all_dry_run_table_g3_and_missing_records_exit_0(world):
     fake.seed(LAB_SCALE, {"project_fo": "P02", "sg_enabled": "Yes", "ownership_accepted": None}, "LS-P02")
     n, w = len(fake.calls), len(fake.writes())
     code, out = status_all(fake, dry_run=True)
-    assert code == EXIT_OK and len(fake.writes()) == w and len(fake.calls) - n == 4   # 4 reads, nothing else
+    assert code == EXIT_OK and len(fake.writes()) == w and len(fake.calls) - n == 5   # 5 reads, nothing else
     t = table(out)
-    for pc in ("P01", "P02"):                     # P02 has a Lab Scale record: still not written
-        assert t[pc].split()[1:3] == ["G2", "Red"] and t[pc].count("would update (") == 1
-        assert t[pc].count("info: workflow guard") == 2 and t[pc].endswith("ok")
+    for pc in ("P01", "P02"):
+        assert t[pc].split()[1:3] == ["G2", "Red"] and t[pc].startswith(f"{pc}       G2   Red    would update (")
+        assert "info: workflow guard" in t[pc] and "info: no record" in t[pc] and t[pc].endswith("ok")
+    assert t["P01"].count("info: no record") == 2                    # no Lab Scale, no Sourcing Readiness record
+    assert t["P02"].count("would update (2 field(s))") == 1          # LS-P02: sg_enabled already Yes
     assert t["P03"].split()[1:3] == ["G3", "-"] and "info: no G3 items yet" in t["P03"] and t["P03"].endswith("ok")
     assert "summary: ok=3, refused=0, error=0" in out
 

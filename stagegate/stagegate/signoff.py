@@ -35,7 +35,8 @@ ROLES_PATH = DATA_DIR / "crams_roles.yaml"
 SIGNERS_FILE = "data/clappia_signers.txt"
 
 CONFIRM_CHEMIST = "C0-0"
-EXTRA_OWNER_ROLES = {CONFIRM_CHEMIST: "Chemist"}   # items that are in no core template
+CHEMIST_CHANGED = "C0-0b"                          # V5 (B11): chemist changed after the checklist was built
+EXTRA_OWNER_ROLES = {CONFIRM_CHEMIST: "Chemist", CHEMIST_CHANGED: "Chemist"}   # items that are in no core template
 DEFAULT_OWNER_ROLE = "BD POC"                        # engine: kickoff / mandatory items are owned by the BD POC
 CARRY_SOURCE = "Carry-forward"                       # keeps the owner / approver copied from its parent
 # The roles of the G2 core checklist, in the order the dry run shows them.
@@ -210,6 +211,17 @@ def confirm_chemist_item(pc: str, gate: str, name: str, n: int, last: str) -> It
             "If wrong, change Chemist (email) in Project Tracker.")
     return Item(pc, gate, CONFIRM_CHEMIST, "Core template", "Confirm chemist", text, "Note",
                 approver_role="R&D lead", approver_roles=["R&D lead"], checkpoint="gate")
+
+
+def chemist_changed_item(pc: str, gate: str, old: str, new: str) -> Item:
+    """C0-0b (V5, ticket #4): the chemist changed from `old` (Project Tracker sg_chemist_baseline) to `new`
+    (chemist_email). A Note acknowledged by the R&D lead's signer, at the project's current gate; one per change:
+    the idempotency key carries both emails (<pc>|<gate>|C0-0b|<old>><new>). status then sets sg_chemist_baseline
+    to `new` (V5.1)."""
+    return Item(pc, gate, CHEMIST_CHANGED, "Core template", f"Chemist changed from {old} to {new}",
+                "Hand over the PHA Level 1 file and executive summary to the new chemist", "Note",
+                approver_role="R&D lead", approver_roles=["R&D lead"], checkpoint="gate",
+                key_extra=f"{old.casefold()}>{new.casefold()}")
 
 
 def refuse_unsigned(cmd: str, problems: list, out) -> None:

@@ -14,7 +14,7 @@ from stagegate.cli import main as cli_main
 from stagegate.engine import Item, load_library
 from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED
 from stagegate.profiles import (CHECKLIST, LAB_SCALE, LS_KEY, LS_LOOKUP, PROJECT_QUERY, PROJECT_TRACKER,
-                                PT_RISK_FIELDS, RISK_SELECT_FIELDS,
+                                PT_RISK_FIELDS, RD_UPDATE, RISK_SELECT_FIELDS, SOURCING,
                                 PT_ROLE_FIELDS, PT_WRITES, SELECT_FIELDS, WORKFLOW_GUARDED, GuardedWriter, WriteRefused,
                                 crams_settings, next_cleared, parse_test_codes, rfv, same, stage_rank, value,
                                 write_problems)
@@ -116,8 +116,9 @@ def world(lab=True, pt=None, pq=None):
     f.seed(PROJECT_TRACKER, pt or pt_record(), "PT1")
     f.seed(PROJECT_QUERY, pq or {"project_co": PC, "current_st_2": "Proposal", "sg_enabled": None,
                                  "sg_cleared_stage": None}, "PQ1")
-    if lab:
-        f.seed(LAB_SCALE, {"project_fo": PC, "sg_enabled": "Yes", "ownership_accepted": None}, "LS1")
+    if lab:   # V5: the fields status writes and the safety-rule triggers exist in the live Lab Scale app
+        f.seed(LAB_SCALE, {"project_fo": PC, "sg_enabled": "Yes", "ownership_accepted": None, "checkpoint_status": None,
+                           "sg_l8_ok": None, "send_to_pd": None, "order_plac": None, "rm_deliver": None}, "LS1")
     return f
 
 
@@ -159,7 +160,8 @@ def test_field_map_and_allowlists():
     assert set(it.to_clappia()) == CHECKLIST_FIELDS - {"done_by"}    # done_by: crams only (signoff.CramsItem)
     assert PT_WRITES == {"sg_current_gate", "traffic_light", "open_critical", "open_standard", "unacked_notes",
                          "sg_blockers", "checkpoint_status", "sg_g1_ready", "sg_g2_ready", "sg_cleared_stage",
-                         "last_engine_run"}
+                         "last_engine_run",
+                         "sg_g3_ready", "dev_type", "sg_chemist_baseline"}   # V5 (addendum A)
     assert len(PT_ROLE_FIELDS) == 11 and "chemist_email" in PT_ROLE_FIELDS
     s = crams_settings(LIB.settings)
     assert s["role_routing"]["Chemist"] == {"field": "chemist_email", "fallback": "rd_lead_email"}
@@ -173,13 +175,19 @@ def test_field_map_and_allowlists():
     ("engine", "create", PROJECT_TRACKER, {"traffic_light"}, "may not create Project Tracker"),
     ("engine", "create", LAB_SCALE, {"sg_enabled"}, "may not create Lab Scale"),
     ("engine", "create", PROJECT_QUERY, {"sg_enabled"}, "may not create Project Query"),
-    ("engine", "edit", LAB_SCALE, {"ownership_accepted"}, "may not edit Lab Scale"),          # V4.1 workflow guard
+    ("engine", "edit", LAB_SCALE, {"ownership_accepted"}, "not in the Lab Scale edit allowlist"),   # V5: LS_WRITES only
+    ("engine", "edit", LAB_SCALE, {"send_to_pd"}, "Send to / Send for"),
     ("engine", "edit", PROJECT_QUERY, {"current_st_2"}, "may not edit Project Query"),
-    ("engine", "edit", LAB_SCALE, {"sg_enabled", "checkpoint_status", "sg_l8_ok"}, "may not edit Lab Scale"),
     ("engine", "edit", PROJECT_QUERY, {"sg_enabled", "sg_cleared_stage"}, "may not edit Project Query"),
     ("seed", "create", LAB_SCALE, {"get_data_f_1", "sg_enabled"}, "its workflow is not guarded yet"),
     ("engine", "create", CHECKLIST, {"item_id", "ticked"}, "not in the Checklist create allowlist"),
-    ("engine", "edit", CHECKLIST, {"ticked"}, "may not edit Checklist"),
+    ("engine", "edit", CHECKLIST, {"ticked", "decision"}, "not in the Checklist edit allowlist"),   # V5: 2 fields only
+    ("engine", "edit", CHECKLIST, {"finance_sent"}, "never written"),
+    ("backfill", "edit", RD_UPDATE, {"sg_norms_email_sent", "norms_sign"}, "not in the R&D Update edit allowlist"),
+    ("backfill", "edit", LAB_SCALE, {"pd_docs_sent", "send_to_pd"}, "Send to / Send for"),
+    ("backfill", "edit", PROJECT_TRACKER, {"pm_sign_pilot_ref"}, "may not edit Project Tracker"),
+    ("backfill", "create", LAB_SCALE, {"pd_docs_sent"}, "may not create Lab Scale"),
+    ("engine", "edit", SOURCING, {"sr_ready_pilot", "rm_coa_status"}, "not in the Sourcing Readiness edit allowlist"),
     ("seed", "edit", PROJECT_TRACKER, {"objectives", "send_to_rd"}, "Send to / Send for"),
     ("seed", "edit", PROJECT_TRACKER, {"end_applic_1"}, "never written"),
     ("seed", "edit", PROJECT_TRACKER, {"sg_enabled"}, "is never written"),
@@ -202,10 +210,19 @@ def test_writer_allows_exactly_the_allowlists():
     assert write_problems("engine", "edit", PROJECT_TRACKER, PT_WRITES) == []   # incl. PT's own sg_cleared_stage,
     assert write_problems("seed", "create", LAB_SCALE, {"get_data_f_1"}) == []  # checkpoint_status (per-app guard)
     assert write_problems("seed", "create", LAB_SCALE, {"project_fo", "sg_enabled"})  # pulled field: never sent
-    # V4.1: no mode, no operation writes the Lab Scale / Project Query fields while their workflows are unguarded
-    for (mode, op, app) in [(m, o, a) for m in ("engine", "seed", "baseline") for o in ("create", "edit")
+    # V4.1: no mode, no operation writes the Lab Scale / Project Query fields while their workflows are unguarded;
+    # V5: except status's Lab Scale edit, which runs the per-record safety rule (GUARD_EXCEPTIONS)
+    assert write_problems("engine", "edit", LAB_SCALE, WORKFLOW_GUARDED[LAB_SCALE]) == []
+    for (mode, op, app) in [(m, o, a) for m in ("engine", "seed", "baseline", "backfill") for o in ("create", "edit")
                             for a in (LAB_SCALE, PROJECT_QUERY)]:
-        assert write_problems(mode, op, app, WORKFLOW_GUARDED[app]), (mode, op, app)
+        if (mode, op, app) != ("engine", "edit", LAB_SCALE):
+            assert write_problems(mode, op, app, WORKFLOW_GUARDED[app]), (mode, op, app)
+    # V5: the new write lists
+    from stagegate.profiles import BACKFILL_FLAGS, CHECKLIST_EDITS, SR_WRITES
+    assert write_problems("engine", "edit", CHECKLIST, CHECKLIST_EDITS) == []
+    assert write_problems("engine", "edit", SOURCING, SR_WRITES) == []
+    for app, flags in BACKFILL_FLAGS.items():
+        assert write_problems("backfill", "edit", app, flags) == [], app
 
 
 def test_value_reads_null_as_empty_and_numbers_compare_as_numbers():
@@ -347,21 +364,22 @@ def test_status_fresh_g1_red_and_rerun_no_change():
     assert "HARD STOP: DF-R5" in pt["sg_blockers"] and pt["last_engine_run"]
     (pt_edit,) = fake.edits(PROJECT_TRACKER)
     assert set(pt_edit["data"]) <= PT_WRITES and "sg_enabled" not in pt_edit["data"]
-    # V4.1: Lab Scale and Project Query are read, never written (their workflows run on every edit)
-    assert fake.edits(LAB_SCALE) == [] and fake.edits(PROJECT_QUERY) == []
-    assert "info         Lab Scale  -- not written (workflow guard); record(s) with project_fo O459E6: LS1" in out
+    # V5: Lab Scale is written again (safety rule passes: nothing set); Project Query is read, never written
+    (ls_edit,) = fake.edits(LAB_SCALE)
+    assert ls_edit["data"] == {"checkpoint_status": "No — G1 not cleared", "sg_l8_ok": ["No"]}
+    assert fake.edits(PROJECT_QUERY) == []
     assert "info         Project Query  -- not written (workflow guard); record(s) with project_co O459E6: PQ1" in out
     n = len(fake.writes())
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and len(fake.writes()) == n and out.count("no change") == 1
+    assert code == EXIT_OK and len(fake.writes()) == n and out.count("no change") == 2
 
 
 def test_status_without_lab_scale_skips_and_reports():
     fake = world(lab=False)
     call(crams.run_inject, fake, PC)
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and "info         Lab Scale  -- not written (workflow guard); record(s) with project_fo " \
-                               "O459E6: none" in out and "error=0, info=2" in out
+    assert code == EXIT_OK and "info         Lab Scale  -- no Lab Scale record with project_fo O459E6; not written" \
+                               in out and "error=0, info=3" in out     # Lab Scale, Sourcing Readiness, Project Query
     assert "missing: open G1 items, Send to R&D, Lab Scale ownership (no Lab Scale record)" in out
 
 
@@ -377,7 +395,8 @@ def test_status_g1_green_clears_lab_sample():
     pt = pt_vals(fake)
     assert pt["traffic_light"] == "Green" and pt["sg_cleared_stage"] == "Lab Sample"
     assert pt["checkpoint_status"] == "No — G2 not opened"
-    assert fake.edits(PROJECT_QUERY) == [] and fake.edits(LAB_SCALE) == []   # V4.1 workflow guard
+    assert fake.edits(PROJECT_QUERY) == []                                    # V4.1 workflow guard
+    assert rfv(fake.rec(LAB_SCALE, "LS1"))["checkpoint_status"] == "No — G2 not opened"   # V5: Lab Scale written
 
 
 def test_status_cleared_stage_never_moves_back_when_items_reopen():
@@ -403,12 +422,12 @@ def test_status_end_application_quirk_skips_and_continues():
 @pytest.mark.parametrize("pt,pq", [(pt_record(**{"@get_data_f": "OTHER"}), None),          # id mismatch
                                    (None, {"project_co": PC, "current_st_2": "Lab Sample"}),   # past cleared
                                    (None, None)])                                               # writable before V4.1
-def test_status_never_writes_project_query_or_lab_scale(pt, pq):
+def test_status_never_writes_project_query(pt, pq):
     fake = world(pt=pt, pq=pq)
     call(crams.run_inject, fake, PC)
     code, out = call(crams.run_status, fake, PC)
-    assert code == EXIT_OK and fake.edits(PROJECT_QUERY) == [] and fake.edits(LAB_SCALE) == []
-    assert out.count("not written (workflow guard)") == 2
+    assert code == EXIT_OK and fake.edits(PROJECT_QUERY) == []
+    assert out.count("not written (workflow guard)") == 1                                     # V5: Project Query only
 
 
 def test_status_dry_run_reads_only():
@@ -546,10 +565,16 @@ def test_open_gate_refused_until_g1_passed_then_opens_g2():
     g2 = [c["data"] for c in fake.creates()][16:]
     assert len(g2) == 17 and all(d["gate"] == ["G2"] for d in g2)
     assert [e["data"] for e in fake.edits(PROJECT_TRACKER)] == [{"sg_current_gate": ["G2 Sample"]}]
-    # status at G2: experiments-may-start text; Lab Scale (sg_l8_ok) not written while its workflow is unguarded
+    # status at G2: experiments-may-start text; V5: Lab Scale written again, L-8 decides sg_l8_ok
     code, out = call(crams.run_status, fake, PC)
     assert pt_vals(fake)["checkpoint_status"].startswith("No — open:")
-    assert fake.edits(LAB_SCALE) == [] and "sg_l8_ok" not in rfv(fake.rec(LAB_SCALE, "LS1"))
+    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "No"
+    decide(item(fake, "L-8"), "Approve with conditions")          # unsigned: not OK yet
+    call(crams.run_status, fake, PC)
+    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "No"
+    item(fake, "L-8")["approver_signature"] = [SIGNATURE]
+    call(crams.run_status, fake, PC)
+    assert rfv(fake.rec(LAB_SCALE, "LS1"))["sg_l8_ok"] == "Yes"
 
 
 # ---------------------------------------------------------------- V3.2: carry-forward
@@ -646,7 +671,9 @@ def test_carry_forward_command_refuses_gate_not_open():
     fake = g1_passed_world()
     code, out = call(crams.run_carry_forward, fake, PC, "G2")
     assert code == EXIT_REFUSED and "G2 is not open for O459E6" in out and fake.creates(CHECKLIST)[16:] == []
-    code, out = call(crams.run_carry_forward, fake, PC, "G3")
+    code, out = call(crams.run_carry_forward, fake, PC, "G3")            # V5: G3 supported, but not open
+    assert code == EXIT_REFUSED and "G3 is not open for O459E6" in out
+    code, out = call(crams.run_carry_forward, fake, PC, "G4")
     assert code == EXIT_REFUSED and "not supported" in out
 
 

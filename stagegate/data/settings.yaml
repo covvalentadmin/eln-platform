@@ -42,6 +42,18 @@ active_core_gates: [G1]
 # Gate Item's owner_email / approver_email, and the Decision record's receiving_poc_email.
 pilot_allowlist: [aqeedat.kaur.sandhu@covvalent.com, sales.crams@covvalent.com, devendar.vanga@covvalent.com]
 enforce_pilot_allowlist: true
+# V5 crams switches (all false until checked in Clappia). While false, live runs list these writes as
+# "would ..." and make none of them.
+#   LABSCALE_FIRE_ONCE_LIVE: Lab Scale v2 fire-once flags are live; drops the Lab Scale safety rule
+#   CHECKLIST_EDITS_LIVE:    the Checklist edit workflow sends no emails on evidence_url / ticked edits
+#   SOURCING_WRITES_LIVE:    the Sourcing Readiness edit workflow is safe for sr_lines_pass / sr_ready_*
+LABSCALE_FIRE_ONCE_LIVE: false
+CHECKLIST_EDITS_LIVE: false
+SOURCING_WRITES_LIVE: false
+# V5 apps whose live version is switched to v2 (labels: Project Tracker, Lab Scale, R&D Update, Project Query,
+# Sourcing Readiness, Process Design, Pilot). Their v2 fields (profiles.V2_FIELDS) then count as available on every
+# record, also on old records that do not carry them yet; until then a v2 field is "not available yet".
+V2_LIVE_APPS: []
 # Projects-app fields (V2-04, extended V2-15). Validated on load: no field in both lists, no role_routing
 # field in system_fields (a role_routing field may be a people_field).
 # people_fields: what people type in the Projects app. inject sends them only when it CREATES the record;
