@@ -13,8 +13,8 @@ Keys (the workflow's CONCATENATE):
                     on O459E7 (23 Dec). The item must match FILE_REF: any app code, timestamp segment optional
                     ("old shape" without it: not confirmed until go-live, counted apart), any name. Two-file keys join
                     both ("v" + ref1 + ref2); an empty file adds "". A field holding several files gives its inner
-                    strings joined with "," (no space), the JavaScript text of a list (V5.2: inferred, not confirmed;
-                    counted as "multi-file (unconfirmed)"). A flag is skipped when any file has a name with "%"
+                    strings joined with "||" (V5.2: confirmed on ZCC64374687, 24 Dec; counted as "multi-file").
+                    A flag is skipped when any file has a name with "%"
                     (percent-encoded: the workflow sees the raw name) or does not match FILE_REF.
   date              "v" + YYYY-MM-DD (E2; read in either date format, E1)
   Project Query     "Yes"
@@ -66,7 +66,8 @@ FILE_REF = re.compile(r"COV\d+-[A-Z]{3}\d{6}-(\d+-)?[0-9a-z]+/.+")    # matched 
 BROKEN_KEY = "v[object Object]"
 RMC_REJECTED_SKIP = "go-ahead would re-fire (RMC Rejected)"
 NEW, OLD = "new", "old"   # file-reference shapes: with / without the timestamp segment
-MULTI = "multi"           # V5.2: a field with several files, inner strings joined with "," (unconfirmed)
+MULTI = "multi"           # V5.2: a field with several files, inner strings joined with "||" (confirmed 24 Dec)
+FILE_JOIN = "||"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,7 +148,7 @@ def _items(rec: dict, field: str) -> list:
 
 def file_ref(rec: dict, field: str) -> tuple:
     """(reference or "", shape NEW / OLD / MULTI / "", problem). "" for an empty field. Several files: the inner
-    strings joined with "," (V5.2, unconfirmed: MULTI). A problem if any file has a "%" in the name or does not
+    strings joined with "||" (V5.2, confirmed 24 Dec: MULTI). A problem if any file has a "%" in the name or does not
     match FILE_REF."""
     items = _file_items(rec, field)
     if not items:
@@ -162,7 +163,7 @@ def file_ref(rec: dict, field: str) -> tuple:
             return "", "", f"{field} does not match the reference shape: {shown!r}"
         shapes.add(NEW if m.group(1) else OLD)
     if len(items) > 1:
-        return ",".join(items), MULTI, ""
+        return FILE_JOIN.join(items), MULTI, ""
     return items[0], shapes.pop(), ""
 
 
@@ -362,7 +363,7 @@ def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX
         if p.old_shape:
             parts.append("old-shape key: " + ", ".join(f for f, s in p.shapes.items() if s == OLD))
         if p.multi:
-            parts.append("multi-file key (unconfirmed): " + _multi_keys(p))
+            parts.append("multi-file key: " + _multi_keys(p))
         if p.same:
             parts.append("already set: " + ", ".join(p.same))
         if p.skip:
@@ -383,10 +384,10 @@ def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX
               f"{sum(len(p.skip) for p in ps)} flag(s) skipped; {sum(1 for p in ps if p.skip_record)} record(s) "
               f"skipped whole; API calls for --live: {estimate(reads, ps, False)} now, "
               f"{estimate(reads, ps, True)} once every flag field is live (v2)", file=out)
-    print("  flags (all records)      new-shape  old-shape  multi-file (unconfirmed)  other", file=out)
+    print("  flags (all records)      new-shape  old-shape  multi-file  other", file=out)
     for rule in RULES[app]:
         ks = [p.shapes.get(rule.flag, "") for p in plans if rule.flag in p.write or rule.flag in p.later]
-        print(f"    {rule.flag:22} {ks.count(NEW):9}  {ks.count(OLD):9}  {ks.count(MULTI):24}  {ks.count(''):5}",
+        print(f"    {rule.flag:22} {ks.count(NEW):9}  {ks.count(OLD):9}  {ks.count(MULTI):10}  {ks.count(''):5}",
               file=out)
     if BRANCHES.get(app):
         print("  edit branches an edit would run (records that get flags: allow-listed / all records)", file=out)
@@ -414,7 +415,7 @@ def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX
     multi = sorted(((f, p.pc, p.sid, p.files.get(f, 0)) for p in plans if p.edited
                     for f, sh in p.shapes.items() if sh == MULTI), key=lambda t: (t[0], t[1], t[2]))
     if multi:
-        print(f"  multi-file keys (unconfirmed): {len(multi)} flag(s), inner strings joined with \",\"", file=out)
+        print(f"  multi-file keys: {len(multi)} flag(s), inner strings joined with \"{FILE_JOIN}\"", file=out)
         print(f"    {'flag':22} {'project':9} {'record':13} files", file=out)
         for flag, pc, sid, n in multi:
             print(f"    {flag:22} {pc or '-':9} {sid:13} {n}", file=out)
@@ -434,7 +435,7 @@ def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX
                 print("  candidate: none (no old-shape record without a multi-file key runs none of the side-effect "
                       "branches; needs --branches-off or a record chosen by hand)", file=out)
         if any(p.multi for p in edited):
-            print(f"  multi-file candidate: {mf.pc or '-':9} {mf.sid:13} multi-file key (unconfirmed): {_multi_keys(mf)}"
+            print(f"  multi-file candidate: {mf.pc or '-':9} {mf.sid:13} multi-file key: {_multi_keys(mf)}"
                   if mf else "  multi-file candidate: none (every multi-file record runs a side-effect branch)",
                   file=out)
     if not live:

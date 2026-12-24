@@ -655,7 +655,7 @@ def test_backfill_counts_shapes_and_suggests_a_safe_old_shape_record(allowlist):
                     ("R3", {"project_co": "P3", "rm_norms_f": [[REF1]]}))
     code, out = bf(fake, allowlist, app="rd")
     assert code == EXIT_OK
-    assert "    sg_norms_email_sent            1          2                         0      0" in out
+    assert "    sg_norms_email_sent            1          2           0      0" in out
     assert ("First live step: backfill-flags --app rd --record <one of the records below> --live, then one UI edit "
             "on that record and check the workflow log shows no step fired, before --all-records --live.") in out
     assert "  candidate: P2        R2            old-shape key: sg_norms_email_sent" in out
@@ -727,7 +727,7 @@ def test_backfill_rd_summary_status_breakdown_and_multi_file_list(allowlist):
     assert "submission status ({$status}) read from: status" in out
     assert "submission status of records that get flags (all records): Draft 2, RMC Approved 2" in out
     assert "approval_1    1 / 2" in out
-    assert '  multi-file keys (unconfirmed): 1 flag(s), inner strings joined with ","' in out
+    assert '  multi-file keys: 1 flag(s), inner strings joined with "||"' in out
     assert "    sg_norms_email_sent    P4        R4            2" in out
 
 

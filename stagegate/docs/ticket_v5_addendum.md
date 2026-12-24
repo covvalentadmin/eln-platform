@@ -81,5 +81,6 @@ Caution: these edits trigger the live edit workflows. Run the backfill only AFTE
   sr_lines_pass text.
 - **4. Pilot (LAB467963):** repeating batch_yield, batch_recovery, batch_coa feed the P-9 summary.
 - **Project Tracker:** dev_type "Development" / "Familiarization"; sg_g3_ready "No" / "Yes"; sg_chemist_baseline text.
-- **Backfill multi-file keys:** "v" + the inner strings joined with "," (no space). Inferred, not confirmed: counted as
-  "multi-file (unconfirmed)"; the dry-run footer names a multi-file live-check candidate.
+- **Backfill multi-file keys:** "v" + the inner strings joined with "||". Confirmed 24 Dec on R&D v2 (record
+  ZCC64374687); "," and "&" inside a file name stay as they are. Counted as "multi-file"; the dry-run footer names a
+  multi-file live-check candidate for the go-live check.

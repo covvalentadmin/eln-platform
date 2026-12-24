@@ -1,6 +1,6 @@
 """V5.2 (24 Dec, field facts read in the Clappia designer): evidence_url holds only the source record's link, L-7 is
 never ticked, Process Design / Sourcing Readiness / 4. Pilot v2 field IDs and options, the Project Tracker values,
-and multi-file backfill keys (inner strings joined with ",", unconfirmed). Offline: LiveFake + the conftest block."""
+and multi-file backfill keys (inner strings joined with "||", confirmed on ZCC64374687 24 Dec). Offline: LiveFake + the conftest block."""
 import io
 from types import SimpleNamespace
 
@@ -236,27 +236,43 @@ def test_dev_type_not_sure_is_left_alone(world):
     assert not pt(fake, "P1").get("dev_type")
 
 
-# ---------------------------------------------------------------- 7. multi-file backfill keys (unconfirmed)
-def test_two_files_join_with_a_comma():
-    r = rule(RD_UPDATE, "sg_norms_email_sent")
-    assert key_for(r, raw(rm_norms_f=[[REF1, REF2]])) == ("v" + REF1 + "," + REF2, "", "multi")
-    assert key_for(r, raw(rm_norms_f=[[REF1], [REF2]]))[0] == "v" + REF1 + "," + REF2
+# ---------------------------------------------------------------- 7. multi-file backfill keys ("||", confirmed)
+# ZCC64374687 (O459E7), R&D v2, 24 Dec: the flag the workflow wrote for a norms field with two files (Clappia UI).
+ZCC_TWO = ("COV908887-PRO965413-1798015097901-464mda8dn5hi00000000/TEST_O459E7_RM_norms_v1.txt",
+           "COV908887-PRO965413-omicig1475ne0000000/NoteGPT_Transcript_NextGen_2026_Advancements_in_Advanced_Materials,"
+           "_Battery_&_Semiconductor_Chemistries.txt")
+ZCC_TWO_FLAG = ("vCOV908887-PRO965413-1798015097901-464mda8dn5hi00000000/TEST_O459E7_RM_norms_v1.txt||COV908887-"
+                "PRO965413-omicig1475ne0000000/NoteGPT_Transcript_NextGen_2026_Advancements_in_Advanced_Materials,"
+                "_Battery_&_Semiconductor_Chemistries.txt")
 
 
-def test_three_files_join_with_commas():
+def test_two_file_key_matches_the_flag_the_v2_workflow_wrote_on_zcc64374687():
     r = rule(RD_UPDATE, "sg_norms_email_sent")
-    assert key_for(r, raw(rm_norms_f=[[REF1, REF2, REF3]])) == ("v" + ",".join((REF1, REF2, REF3)), "", "multi")
+    key, why, shape = key_for(r, raw(rm_norms_f=[list(ZCC_TWO)]))
+    assert (key, why, shape) == (ZCC_TWO_FLAG, "", "multi")
+    assert ",_Battery_&_" in key                                          # "," and "&" in the name kept as they are
+
+
+def test_two_files_join_with_double_bar():
+    r = rule(RD_UPDATE, "sg_norms_email_sent")
+    assert key_for(r, raw(rm_norms_f=[[REF1, REF2]])) == ("v" + REF1 + "||" + REF2, "", "multi")
+    assert key_for(r, raw(rm_norms_f=[[REF1], [REF2]]))[0] == "v" + REF1 + "||" + REF2
+
+
+def test_three_files_join_with_double_bars():
+    r = rule(RD_UPDATE, "sg_norms_email_sent")
+    assert key_for(r, raw(rm_norms_f=[[REF1, REF2, REF3]])) == ("v" + "||".join((REF1, REF2, REF3)), "", "multi")
 
 
 def test_multi_file_with_old_shape_items_is_still_multi():
     r = rule(RD_UPDATE, "sg_norms_email_sent")
-    assert key_for(r, raw(rm_norms_f=[[OLD1, REF1]])) == ("v" + OLD1 + "," + REF1, "", "multi")
+    assert key_for(r, raw(rm_norms_f=[[OLD1, REF1]])) == ("v" + OLD1 + "||" + REF1, "", "multi")
 
 
 def test_two_part_key_with_a_multi_file_part():
     r = rule(RD_UPDATE, "sg_goahead_sent")
     assert key_for(r, raw(give_goahe="Yes", paper_cost=[[REF1, REF2]], final_cost_2=[[REF3]])) == \
-        ("v" + REF1 + "," + REF2 + REF3, "", "multi")                   # parts still concatenate with nothing between
+        ("v" + REF1 + "||" + REF2 + REF3, "", "multi")                   # parts still concatenate with nothing between
 
 
 @pytest.mark.parametrize("files", [[[REF1, "COV908887-PRO965413-1-ab/x%20y.pdf"]],
@@ -284,15 +300,15 @@ def test_summary_column_list_and_multi_file_candidate(allowlist):
                     ("R4", {"project_co": "P4", "rm_norms_f": [[REF1]]}))
     code, out = bf(fake, allowlist, app="rd")
     assert code == EXIT_OK and len(fake.calls) == 1
-    assert "  flags (all records)      new-shape  old-shape  multi-file (unconfirmed)  other" in out
-    assert "    sg_norms_email_sent            1          1                         2      0" in out
-    assert '  multi-file keys (unconfirmed): 2 flag(s), inner strings joined with ","' in out
+    assert "  flags (all records)      new-shape  old-shape  multi-file  other" in out
+    assert "    sg_norms_email_sent            1          1           2      0" in out
+    assert '  multi-file keys: 2 flag(s), inner strings joined with "||"' in out
     assert "    sg_norms_email_sent    P1        R1            2" in out
     assert "    sg_norms_email_sent    P2        R2            3" in out
-    assert "multi-file key (unconfirmed): sg_norms_email_sent (2 files)" in out       # the record row
+    assert "multi-file key: sg_norms_email_sent (2 files)" in out       # the record row
     assert "  candidate: P3        R3            old-shape key: sg_norms_email_sent" in out
     # R1 runs approval_1 (RMC Approved): R2 is the first multi-file record with no side-effect branch
-    assert "  multi-file candidate: P2        R2            multi-file key (unconfirmed): sg_norms_email_sent " \
+    assert "  multi-file candidate: P2        R2            multi-file key: sg_norms_email_sent " \
            "(3 files)" in out
 
 
