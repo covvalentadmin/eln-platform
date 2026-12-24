@@ -224,6 +224,29 @@ def chemist_changed_item(pc: str, gate: str, old: str, new: str) -> Item:
                 key_extra=f"{old.casefold()}>{new.casefold()}")
 
 
+REVIEW_NOTE_PREFIX = "RV-"     # V6 (B5): one Note per open "R&D change needed" entry of the ELN review log
+
+
+def review_key(pc: str, review_id) -> str:
+    return f"{pc}-{REVIEW_NOTE_PREFIX}{review_id}"
+
+
+def review_change_item(pc: str, gate: str, entry: dict) -> Item:
+    """RV-<review_id> (V6, B5): an Open review-log entry with rd_change_needed. A Note at the project's current gate,
+    acknowledged by the R&D lead's signer (as C0-0b); idempotency key <code>-RV-<review_id>, so it is created once
+    whatever the gate. The script never edits or closes it."""
+    rid = entry.get("review_id")
+    step = entry.get("step_no")
+    step = "—" if step in (None, "") else step
+    title = (f"R&D change needed: {entry.get('source') or '?'} step {step}: "
+             + " ".join(str(entry.get("entry") or "").split())[:120])
+    criterion = ("R&D response: " + " ".join(str(entry.get("rd_response") or "").split())[:200]
+                 + f". Close entry #{rid} in the ELN dashboard review log once the change is made.")
+    return Item(pc, gate, f"{REVIEW_NOTE_PREFIX}{rid}", "Core template", title, criterion, "Note",
+                approver_role="R&D lead", approver_roles=["R&D lead"], checkpoint="gate",
+                key_override=review_key(pc, rid))
+
+
 def refuse_unsigned(cmd: str, problems: list, out) -> None:
     print(f"{cmd} refused: {len(problems)} sign-off problem(s): every item needs a signer on {SIGNERS_FILE}. "
           "Nothing written.", file=out)

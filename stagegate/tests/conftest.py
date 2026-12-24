@@ -66,5 +66,22 @@ def crams_data(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(signoff, "SIGNERS_PATH", d / "clappia_signers.txt")
     monkeypatch.setattr(signoff, "ROLES_PATH", d / "crams_roles.yaml")
     monkeypatch.setattr(eln, "AUTHORS_PATH", d / "eln_authors.yaml")
-    monkeypatch.setattr(eln, "http_get_json", lambda url, timeout: [])
+    monkeypatch.setattr(eln, "http_get_json", fake_eln_get)
     return d
+
+
+def zero_review_row(code):
+    return {"project_code": code, "open": 0, "closed": 0, "rd_change_open": 0, "open_pdr": 0, "closed_pdr": 0,
+            "open_demo": 0, "closed_demo": 0, "max_pdr_revision": None, "last_updated": None}
+
+
+def fake_eln_get(url, timeout):
+    """The default ELN for every test: no experiments, and (V6) a review log with no entries for any project."""
+    import urllib.parse
+    parts = urllib.parse.urlparse(url)
+    if parts.path.endswith("/api/review/summary"):
+        codes = urllib.parse.parse_qs(parts.query).get("codes", [""])[0].split(",")
+        return {"projects": [zero_review_row(c) for c in codes if c]}
+    if "/api/review/" in parts.path:
+        return {"entries": [], "counts": {"open": 0, "closed": 0, "rd_change_open": 0}}
+    return []

@@ -1,7 +1,7 @@
 """stagegate CLI — v0.1. `preview` (offline dry run), `inject` (Clappia write), `status` (traffic light),
 `open-gate` (open G2 for a project that has passed G1), `seed-fx` (crams test data only),
 `carry-forward` (crams: condition items for a gate already open), `baseline` (crams: start point of
-projects already running).
+projects already running), `review-summary` (crams, V6: the ELN review-log counts; no Clappia calls).
 
 --profile (V3): `test` (default) = the SG-TEST apps, unchanged; `crams` = the live CRAMS apps
 (stagegate/profiles.py), always with --project, never with a fixture."""
@@ -11,6 +11,7 @@ import json
 import sys
 
 from stagegate.clappia import count_line, reset_call_count
+from stagegate.eln import eln_count_line, reset_eln_count
 from stagegate.engine import SettingsError, TemplateError, build_checklist, load_library
 from stagegate.profiles import DEFAULT_PROFILE, PROFILES
 
@@ -121,7 +122,12 @@ def main(argv=None) -> int:
     bf.add_argument("--branches-off", action="store_true",
                     help="confirm the side-effect edit branches are switched off in the Clappia designer (needed for "
                          "--live when a record in scope would run one); changes nothing else")
-    for sp in (ij, st, og, sf, cf, bl, bf):
+    rv = sub.add_parser("review-summary", help="crams (V6): the ELN review-log counts per project (PDR and demo "
+                        "batch, open / closed, R&D change open); ELN API only, no Clappia calls")
+    which = rv.add_mutually_exclusive_group(required=True)
+    which.add_argument("--project", help="Project code, e.g. O459E7")
+    which.add_argument("--codes", metavar="FILE", help="Project codes, one per line")
+    for sp in (ij, st, og, sf, cf, bl, bf, rv):
         sp.add_argument("--profile", choices=PROFILES, default=DEFAULT_PROFILE,
                         help="App set: test = SG-TEST apps (default), crams = live CRAMS apps")
     a = p.parse_args(argv)
@@ -132,6 +138,8 @@ def main(argv=None) -> int:
         cf.error("carry-forward is for the crams profile only: pass --profile crams")
     if a.cmd == "baseline" and not crams:
         bl.error("baseline is for the crams profile only: pass --profile crams")
+    if a.cmd == "review-summary" and not crams:
+        rv.error("review-summary is for the crams profile only: pass --profile crams")
     if a.cmd == "backfill-flags" and not crams:
         bf.error("backfill-flags is for the crams profile only: pass --profile crams")
     if a.cmd == "status" and a.all and (not crams or a.fixture or a.project or a.gate):
@@ -145,9 +153,11 @@ def main(argv=None) -> int:
     if a.cmd == "preview":  # offline: never calls Clappia, output unchanged (FX snapshots)
         return dispatch(a, crams)
     reset_call_count()
+    reset_eln_count()
     try:
         return dispatch(a, crams)
-    finally:  # every Clappia command, dry runs and failed runs included
+    finally:  # every Clappia command, dry runs and failed runs included; the Clappia line stays last
+        print(eln_count_line(), flush=True)   # V6: ELN API calls, counted apart
         print(count_line(), flush=True)
 
 
@@ -155,6 +165,9 @@ def dispatch(a, crams: bool) -> int:
     try:
         if crams:
             from stagegate import crams as cr
+            if a.cmd == "review-summary":
+                from stagegate.review_log import run_review_summary
+                return run_review_summary(project=a.project, codes_file=a.codes)
             if a.cmd == "baseline":
                 from stagegate.baseline import run_baseline
                 return run_baseline(live=a.live, codes_file=a.codes)

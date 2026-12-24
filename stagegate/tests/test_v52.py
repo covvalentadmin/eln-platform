@@ -14,6 +14,7 @@ from stagegate.profiles import (CHECKLIST, DEV_TYPES, PD_FIELDS, PILOT, PROCESS_
                                 PROJECT_TRACKER, RD_UPDATE, SELECT_FIELDS, SOURCING, SR_STAGES, GuardedWriter,
                                 WriteRefused, record_url, write_problems)
 from stagegate.inject import to_payload
+from stagegate.review_log import Counts
 from test_baseline_v4 import pt, world  # noqa: F401  (world is a fixture)
 from test_v5 import REF1, REF2, OLD1, bf, g3, pd_rec, raw, rd_world, rule, status, switches
 
@@ -127,24 +128,26 @@ def test_checklist_edits_switch_stays_off():
 
 # ---------------------------------------------------------------- 3. Process Design v2
 def test_pd_field_map_v52():
-    assert PD_FIELDS["norms_result"] is None                             # P-3 waits for B8
+    assert PD_FIELDS["norms_result"] == "eln_norms_"                     # V6: P-3 reads the ELN norms check (B8)
     for f in ("pdr_open_comments", "pdr_review_rounds", "close_pe_sign", "close_rd_sign"):
         assert PD_FIELDS[f] == f
     assert not {"open_review_entries", "tt_sign_pd", "tt_sign_rd", "tt_sign_em"} & set(PD_FIELDS)
 
 
-def test_p5_is_manual_and_shows_the_review_fields():
+def test_p5_is_manual_without_the_review_log_and_shows_the_review_fields():
+    """V6: P-5 is decided by the ELN review log; without it, manual, with the PDR review fields after."""
     r = evidence.g3_evidence(raw(), [full_pd(pdr_review_rounds="2", pdr_open_comments="Check\nDSC  again")], [], [],
                              io.StringIO())
     assert r["P-5"].manual and not r["P-5"].ready
-    assert r["P-5"].evidence == "pdr_review_rounds 2; pdr_open_comments 'Check DSC again'"
-    assert r["P-3"].manual and r["P-3"].evidence == evidence.NOT_BUILT
+    assert r["P-5"].evidence == ("ELN review log unreachable; pdr_review_rounds 2; "
+                                 "pdr_open_comments 'Check DSC again'")
+    assert r["P-3"].manual and r["P-3"].evidence == evidence.NOT_AVAILABLE   # V6: eln_norms_ is a v2 field
 
 
 @pytest.mark.parametrize("st,ready", [("Draft", False), ("In review", False), ("Approved", True), (None, False)])
 def test_p4_ready_only_when_approved(st, ready):
-    r = evidence.g3_evidence(raw(), [full_pd(pdr_status=st)], [], [], io.StringIO())
-    assert r["P-4"].manual and r["P-4"].ready is ready
+    r = evidence.g3_evidence(raw(), [full_pd(pdr_status=st)], [], [], io.StringIO(), review=Counts())
+    assert r["P-4"].manual and r["P-4"].ready is ready                   # V6: no PDR query open (none at all)
     assert "pdr_rd_sign signed; pdr_pe_sign signed" in r["P-4"].evidence
 
 

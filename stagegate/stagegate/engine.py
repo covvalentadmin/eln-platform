@@ -243,9 +243,12 @@ class Item:
     owner_fallback: bool = False  # owner_email is a fallback; role_fallback stays the approver's flag
                                   # (for Standard core items it still marks the "Owner: <role>" label)
     key_extra: str = ""           # V5: appended to the idempotency key (C0-0b: one Note per new chemist email)
+    key_override: str = ""        # V6: the whole idempotency key (RV Notes: <code>-RV-<review_id>, gate-independent)
 
     @property
     def idempotency_key(self) -> str:
+        if self.key_override:
+            return self.key_override
         return f"{self.project_code}|{self.gate}|{self.item_id}" + (f"|{self.key_extra}" if self.key_extra else "")
 
     def to_clappia(self) -> dict:

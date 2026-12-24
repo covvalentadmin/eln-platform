@@ -47,9 +47,13 @@ enforce_pilot_allowlist: true
 #   LABSCALE_FIRE_ONCE_LIVE: Lab Scale v2 fire-once flags are live; drops the Lab Scale safety rule
 #   CHECKLIST_EDITS_LIVE:    the Checklist edit workflow sends no emails on evidence_url / ticked edits
 #   SOURCING_WRITES_LIVE:    the Sourcing Readiness edit workflow is safe for sr_lines_pass / sr_ready_*
+#   PD_REVIEW_WRITES_LIVE:   V6: status writes the ELN review-log counts (open_revie / closed_rev) to Process
+#                            Design; also needs Process Design in V2_LIVE_APPS. The safety rule (PD_REFIRE)
+#                            always applies
 LABSCALE_FIRE_ONCE_LIVE: false
 CHECKLIST_EDITS_LIVE: false
 SOURCING_WRITES_LIVE: false
+PD_REVIEW_WRITES_LIVE: false
 # V5 apps whose live version is switched to v2 (labels: Project Tracker, Lab Scale, R&D Update, Project Query,
 # Sourcing Readiness, Process Design, Pilot). Their v2 fields (profiles.V2_FIELDS) then count as available on every
 # record, also on old records that do not carry them yet; until then a v2 field is "not available yet".

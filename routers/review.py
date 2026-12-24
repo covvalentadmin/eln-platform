@@ -1,7 +1,8 @@
 """
 routers/review.py — B7 process review log (PDR queries and demo-batch observations)
 
-GET    /api/review/summary?codes=A,B  — counts per project (read by the stage-gate script, item P-3)
+GET    /api/review/summary?codes=A,B  — counts per project, also per source (read by the stage-gate script,
+                                        stage-gate items P-4 (PDR queries) and P-5 (demo batch))
 GET    /api/review/{project_code}     — entries (not deleted) + counts
 POST   /api/review                    — create an entry
 PATCH  /api/review/{review_id}        — action respond / close / reopen
@@ -26,6 +27,7 @@ CODE_RE = re.compile(r"^[A-Z0-9]{4,12}$")
 CODE_PATTERN = r"^[A-Z0-9]{4,12}$"
 MAX_SUMMARY_CODES = 100
 BIT_COLS = ("deviation", "rd_change_needed")
+SOURCE_COUNTS = ("open_pdr", "closed_pdr", "open_demo", "closed_demo")   # V6 (B7.1): per-source summary counts
 
 ENTRY_COLS = (
     "review_id, project_code, source, pdr_revision, step_no, step_text, entry, deviation, "
@@ -152,6 +154,10 @@ def review_summary(codes: str = Query(..., description="Comma-separated project 
             "SUM(CASE WHEN status = 'Open' THEN 1 ELSE 0 END) AS open_count, "
             "SUM(CASE WHEN status = 'Closed' THEN 1 ELSE 0 END) AS closed_count, "
             "SUM(CASE WHEN status = 'Open' AND rd_change_needed = 1 THEN 1 ELSE 0 END) AS rd_change_open, "
+            "SUM(CASE WHEN status = 'Open' AND source = 'PDR' THEN 1 ELSE 0 END) AS open_pdr, "
+            "SUM(CASE WHEN status = 'Closed' AND source = 'PDR' THEN 1 ELSE 0 END) AS closed_pdr, "
+            "SUM(CASE WHEN status = 'Open' AND source = 'Demo batch' THEN 1 ELSE 0 END) AS open_demo, "
+            "SUM(CASE WHEN status = 'Closed' AND source = 'Demo batch' THEN 1 ELSE 0 END) AS closed_demo, "
             "MAX(pdr_revision) AS max_pdr_revision, "
             "MAX(COALESCE(updated_at, created_at)) AS last_updated "
             "FROM sg_review_log WHERE is_deleted = 0 AND project_code IN (" + placeholders + ") "
@@ -170,6 +176,7 @@ def review_summary(codes: str = Query(..., description="Comma-separated project 
             "open": int(r["open_count"] or 0) if r else 0,
             "closed": int(r["closed_count"] or 0) if r else 0,
             "rd_change_open": int(r["rd_change_open"] or 0) if r else 0,
+            **{k: int(r[k] or 0) if r else 0 for k in SOURCE_COUNTS},
             "max_pdr_revision": r["max_pdr_revision"] if r else None,
             "last_updated": r["last_updated"] if r else None,
         })

@@ -39,7 +39,7 @@ from typing import Callable, Optional
 
 import yaml
 
-from stagegate import evidence, fields
+from stagegate import evidence, fields, review_log
 from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
 from stagegate.engine import CHECKPOINT_LABELS, DATA_DIR, Item, build_checklist, build_core_items, load_library
@@ -49,7 +49,8 @@ from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, g
 from stagegate.pilot import entry_violations, refuse
 from stagegate.profiles import (CHECKLIST, CHEMIST_BASELINE, CLEARED_BY_GATE, DEV_TYPE, DEV_TYPES, G3_READY,
                                 GATE_LABELS, LAB_SCALE, LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, LS_REFIRE,
-                                LS_SEND_TO_SUPPLY, MULTI_SELECT, NEVER_TICK, PD_KEY, PILOT, PILOT_KEY, PILOT_STARTED,
+                                LS_SEND_TO_SUPPLY, MULTI_SELECT, NEVER_TICK, PD_FIELDS, PD_KEY, PD_REFIRE, PILOT,
+                                PILOT_KEY, PILOT_STARTED,
                                 PQ_DEV_FAM, PQ_KEY,
                                 PROCESS_DESIGN, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED,
                                 PT_GATE, PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_RISK_FIELDS,
@@ -62,7 +63,7 @@ from stagegate.readback import TARGET, ReadBack
 from stagegate.readiness import evaluate, experiments_may_start, is_closed
 from stagegate.risks import CONFIDENCE, SCORES, RiskShapeError, sidecar_from
 from stagegate.signoff import (CHEMIST_CHANGED, assign_signers, chemist_changed_item, first_address, item_problems,
-                               load_signers, record_problems, refuse_unsigned)
+                               load_signers, record_problems, refuse_unsigned, review_change_item)
 from stagegate.status import utc_stamp
 
 END_APP_FIELD = "end_applic_1"
@@ -84,6 +85,8 @@ PILOT_STARTED_TEXT = "Yes — pilot already started"
 PRE_PILOT = CHECKPOINT_LABELS["pre_pilot"]
 # V5 switches (data/settings.yaml). Off: live runs list these writes as "would ..." and make none of them.
 LS_SWITCH, CHECKLIST_SWITCH, SOURCING_SWITCH = "LABSCALE_FIRE_ONCE_LIVE", "CHECKLIST_EDITS_LIVE", "SOURCING_WRITES_LIVE"
+PD_SWITCH = "PD_REVIEW_WRITES_LIVE"   # V6 (B4): Process Design open_revie / closed_rev
+PD_REFIRE_TEXT = "Process Design workflow would re-fire"
 V2_SWITCH = "V2_LIVE_APPS"   # app labels whose live version is v2: their v2 fields count as available (fields.py)
 LS_REFIRE_TEXT = "Lab Scale workflow would re-fire"
 LS_SUPPLY_TEXT = f"{LS_REFIRE_TEXT} (Send to Supply = Yes)"
@@ -187,7 +190,8 @@ def read_back(client, pc: str, sleep, out) -> ReadBack:
                      CHECKLIST: lambda: client.get_submissions(CHECKLIST, {"project_code": pc}),
                      LAB_SCALE: lambda: client.get_submissions(LAB_SCALE, {LS_KEY: pc}),
                      PROJECT_QUERY: lambda: client.get_submissions(PROJECT_QUERY, {PQ_KEY: pc}),
-                     SOURCING: lambda: client.get_submissions(SOURCING, {SR_KEY: pc})},
+                     SOURCING: lambda: client.get_submissions(SOURCING, {SR_KEY: pc}),
+                     PROCESS_DESIGN: lambda: client.get_submissions(PROCESS_DESIGN, {PD_KEY: pc})},
                     changed, sleep, out)
 
 
@@ -482,6 +486,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
         return EXIT_REFUSED
     lib = _library()   # settings errors before the first call
     fields.reset_not_available(lib.settings.get(V2_SWITCH))
+    review_log.reset()
     client = client_factory(cfg)
     return status_project(client, client, pc, gate, dry_run, now, sleep, out, lib=lib)
 
@@ -553,14 +558,17 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
     gate = gate or current
     # V5: sources that close or evidence items (G1-09 at G1, the G3 items at G3); Standard items closed by their
     # source count as Done from here on, whatever the Checklist record says yet
-    closures = auto_closures(st, gate, out)
+    review = review_log.RUN.counts(pc, out)    # V6: ELN review-log counts (None: unreachable); ELN, not Clappia
+    closures = auto_closures(st, gate, out, review)
     st.records = apply_closures(st.records, closures)
     note = planned_chemist_note(st, current, lib) if gate == current else None
-    real_keys = {r.get("idempotency_key") for r in st.records}          # before the planned Note is counted
-    if note is not None and note.idempotency_key not in real_keys:
-        st.records = st.records + [{"gate": note.gate, "item_id": note.item_id, "base_item_id": note.item_id,
-                                    "item_class": "Note", "item_status": "", "source": note.source,
-                                    "superseded": "No", "hard_stop": "No", "idempotency_key": note.idempotency_key}]
+    rv_notes = planned_review_notes(st, current, review, out) if gate == current else []   # V6 (B5)
+    real_keys = {r.get("idempotency_key") for r in st.records}          # before the planned Notes are counted
+    for n in ([note] if note is not None else []) + rv_notes:
+        if n.idempotency_key not in real_keys:
+            st.records = st.records + [{"gate": n.gate, "item_id": n.item_id, "base_item_id": n.item_id,
+                                        "item_class": "Note", "item_status": "", "source": n.source,
+                                        "superseded": "No", "hard_stop": "No", "idempotency_key": n.idempotency_key}]
     ev = evaluate(st.records, gate)
     if st.passed(gate):
         light, blockers = "Green", PASSED_BLOCKERS
@@ -588,6 +596,7 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         print(f"  {g}: {items}; {state}", file=out)
     print(f"  stage cleared up to: {cleared}" + ("" if cleared == st.cleared() else f" (was {st.cleared()})"), file=out)
     print(f"  checkpoint: {checkpoint}", file=out)
+    print(f"  review log: {review.line() if review is not None else 'unreachable'}", file=out)   # V6 (B7)
     for item_id, c in closures.items():
         print(f"  evidence {item_id}: " + ("closed by source; " if c.closed else "manual; " if c.manual else "open; ")
               + (c.evidence or "-") + (f"; link {c.url}" if c.url else ""), file=out)
@@ -602,9 +611,11 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
     own = rb is None
     rb = read_back(client, pc, sleep, out) if own else rb
 
-    def write(app, rec, wanted, label_, stamp=None, switch: Optional[str] = None, verb=("update", "updated")) -> bool:
+    def write(app, rec, wanted, label_, stamp=None, switch: Optional[str] = None, verb=("update", "updated"),
+              hold: str = "") -> bool:
         """Edit only the fields that differ. True if the record is now as wanted (or nothing to do).
-        switch: a settings switch that must be on for a live write; off, the edit is listed as "would ..." only."""
+        switch: a settings switch that must be on for a live write; off, the edit is listed as "would ..." only.
+        hold (V6): a reason not to write at all (listed as "would ..." too, e.g. Process Design v2 not live)."""
         sid = rec.get("submissionId", "")
         diff = changed(rec.get("submissionFieldValues") or {}, wanted, MULTI_SELECT.get(app, ()))
         target = f"{label_} {sid}"
@@ -620,8 +631,9 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
             rows.append(("error", target, str(ex)))
             return False
         off = switch is not None and not switch_on(settings, switch)
-        if dry_run or off:
-            rows.append((f"would {verb[0]}", target, shown + (f" ({switch} off: not written)" if off else "")))
+        if dry_run or off or hold:
+            rows.append((f"would {verb[0]}", target, shown + (f" ({hold}: not written)" if hold else
+                                                              f" ({switch} off: not written)" if off else "")))
             return True
         try:
             writer.edit(app, sid, diff)
@@ -651,6 +663,14 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
                 if any(t == f"Checklist item {note.idempotency_key}" and s in ("created", "would create", "skipped")
                        for s, t, _ in rows):
                     chemist_to = first_address(st.pm.get("chemist_email", ""))
+        # 1b. V6 (B5): one Note per open "R&D change needed" review-log entry (created once: <code>-RV-<id>)
+        if rv_notes:
+            items = assign_signers(rv_notes, st.pm, lib)
+            probs = item_problems(items)
+            if probs:
+                rows.append(("error", f"Checklist item {pc}-RV", "not created: " + "; ".join(probs)))
+            else:
+                _create_items(writer, items, set(real_keys), dry_run, rows, rb, confirm=False)
         # 2. auto-evidence edits on existing items (CHECKLIST_EDITS_LIVE)
         for item_id, rec, edit in checklist_edits(st, gate, closures):
             write(CHECKLIST, rec, to_payload(edit, SELECT_FIELDS[CHECKLIST]),
@@ -667,11 +687,15 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         pt_ok = write(PROJECT_TRACKER, st.pt, to_payload(pt_wanted, sel_pt), "Project Tracker",
                       stamp="last_engine_run")
         # 4. Lab Scale (V5 ticket #1) and Sourcing Readiness (addendum A); Project Query is never written
+        # 5. Process Design (V6 B4, G3 only: the app is read there): the review-log counts
+        later = ("Lab Scale", "Sourcing Readiness") + (("Process Design",) if current == "G3" else ())
         if pt_ok:
             write_lab(st, checkpoint, baselined, settings, write, rows, out)
             write_sourcing(st, write, rows, out)
+            if current == "G3":
+                write_process_design(st, review, write, rows)
         else:
-            for target in ("Lab Scale", "Sourcing Readiness"):
+            for target in later:
                 rows.append(("skipped", target, f"Project Tracker not written; {target} left as it is"))
         rows.append(("info", "Project Query", f"{WORKFLOW_GUARD}; record(s) with {PQ_KEY} {st.pc}: "
                                               + (", ".join(r.get("submissionId", "") for r in st.query) or "none")))
@@ -684,13 +708,13 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
 
 
 # ---------------------------------------------------------------- V5 status helpers
-def auto_closures(st: State, gate: str, out) -> dict:
+def auto_closures(st: State, gate: str, out, review=None) -> dict:
     """item_id -> evidence.Closure for the items of `gate` that have a source (ticket #2 G1-09, #7 G3)."""
     if gate == "G1":
         return {"G1-09": evidence.g1_09(st.pt, st.rd, out)} if any(
             r.get("base_item_id", r.get("item_id")) == "G1-09" and r.get("gate") == "G1" for r in st.records) else {}
     if gate == "G3":
-        return evidence.g3_evidence(st.pt, st.pd, st.sr, st.pilot, out)
+        return evidence.g3_evidence(st.pt, st.pd, st.sr, st.pilot, out, review=review)
     return {}
 
 
@@ -726,7 +750,8 @@ def checklist_edits(st: State, gate: str, closures: dict) -> list:
         c = closures.get(iid)
         sid = st.sids.get(r.get("idempotency_key", ""))
         if c is None or not sid or r.get("gate") != gate or r.get("source") != "Core template" \
-                or r.get("superseded") == "Yes" or not c.url or c.evidence == evidence.NOT_BUILT:
+                or r.get("superseded") == "Yes" or not c.url \
+                or c.evidence in (evidence.NOT_BUILT, evidence.NOT_AVAILABLE):
             continue
         # evidence is never overwritten, so it is written only when final: the source closes a Standard item, or
         # shows a Critical one ready for the approver (P-4 PDR Approved, GATE-2 reports filled, P-9 >= 3 batches).
@@ -838,11 +863,61 @@ def write_sourcing(st: State, write, rows, out) -> None:
     write(SOURCING, rec, to_payload(wanted, SELECT_FIELDS[SOURCING]), target, switch=SOURCING_SWITCH)
 
 
+def pd_refire(rec: dict) -> str:
+    """V6 (B4) safety rule, always on: why editing this Process Design record would re-run its workflow ("" = safe)."""
+    v = rfv(rec)
+    return "; ".join(f"{f} = {v.get(f)!r}" for f, want in PD_REFIRE if v.get(f, "").strip() == want)
+
+
+def write_process_design(st: State, review, write, rows) -> None:
+    """V6 (B4): Process Design open_revie / closed_rev = the ELN review-log open / closed counts (PDR + demo batch),
+    one record per project, only what changed. Never a record its workflow would re-run on (PD_REFIRE, always on);
+    no 0/0 write for a project without entries unless the record already holds a value. Written only when Process
+    Design is in V2_LIVE_APPS and PD_REVIEW_WRITES_LIVE is on; otherwise listed as "would update"."""
+    target = "Process Design"
+    if not st.pd:
+        rows.append(("info", target, f"no Process Design record with {PD_KEY} {st.pc}; not written"))
+        return
+    if len(st.pd) > 1:
+        rows.append(("skipped", target, f"{len(st.pd)} Process Design records for {st.pc}; expected 1, not written"))
+        return
+    rec = st.pd[0]
+    sid = rec.get("submissionId", "")
+    if review is None:
+        rows.append(("info", f"{target} {sid}", f"{review_log.UNREACHABLE_TEXT}; not written"))
+        return
+    why = pd_refire(rec)
+    if why:
+        rows.append(("skipped", f"{target} {sid}", f"{PD_REFIRE_TEXT} ({why}); not written"))
+        return
+    o_id, c_id = PD_FIELDS["review_open"], PD_FIELDS["review_closed"]
+    v = rfv(rec)
+    if not review.any and not (v.get(o_id, "").strip() or v.get(c_id, "").strip()):
+        rows.append(("info", f"{target} {sid}", "no review-log entries; not written"))
+        return
+    hold = "" if "Process Design" in fields.LIVE_V2 else "Process Design not in V2_LIVE_APPS"
+    write(PROCESS_DESIGN, rec, {o_id: str(review.open), c_id: str(review.closed)}, target, switch=PD_SWITCH,
+          hold=hold)
+
+
+def planned_review_notes(st: State, current: str, review, out) -> list:
+    """V6 (B5): an RV-<id> Note for each Open review-log entry with rd_change_needed (the entries are read only when
+    the summary shows rd_change_open > 0)."""
+    if review is None or review.rd_change_open <= 0:
+        return []
+    entries = review_log.RUN.entries(st.pc, out)
+    if entries is None:
+        return []
+    return [review_change_item(st.pc, current, e) for e in entries
+            if e.get("status") == "Open" and e.get("rd_change_needed") in (True, 1) and e.get("review_id") is not None]
+
+
 STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, PROJECT_QUERY, SOURCING)   # read for every project
 # V5: read on first use, only when a project needs them (R&D Update: G1; Process Design, 4. Pilot: G3 with items)
 STATUS_APPS_LAZY = (RD_UPDATE, PROCESS_DESIGN, PILOT)
-WRITTEN_STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, SOURCING)
-WRITTEN_APPS = ("Project Tracker", "Lab Scale", "Project Query", "Sourcing Readiness", "Checklist")
+WRITTEN_STATUS_APPS = (PROJECT_TRACKER, CHECKLIST, LAB_SCALE, SOURCING, PROCESS_DESIGN)
+WRITTEN_APPS = ("Project Tracker", "Lab Scale", "Project Query", "Sourcing Readiness", "Checklist",
+                "Process Design")
 RESULT = {EXIT_OK: "ok", EXIT_REFUSED: "refused", EXIT_ERRORS: "error"}
 FIELD_NAME = re.compile(r"(?:^|, )([A-Za-z_@][\w@]*)=")   # the field=value pairs of a write row
 
@@ -862,7 +937,7 @@ def app_cell(rows: list, app: str) -> str:
             return f"{s} ({len(FIELD_NAME.findall(d))} field(s)){off}"
         if s == "skipped" and d == "no change":
             return "no change"
-        if s == "skipped" and d.startswith(LS_REFIRE_TEXT):
+        if s == "skipped" and d.startswith((LS_REFIRE_TEXT, PD_REFIRE_TEXT)):
             return "skipped: would re-fire"
         if s == "info":
             return "info: " + ("workflow guard" if WORKFLOW_GUARD in d else
@@ -915,6 +990,7 @@ def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_pat
     except ClappiaError as ex:
         print(f"{cmd}: read failed, nothing written: {ex}", file=out)
         return EXIT_ERRORS
+    review_log.reset().prefetch(codes, out)   # V6: one ELN summary call (per 100 codes) for every project
     rb = ReadBack({app: (lambda app=app: snap.reload(app)) for app in WRITTEN_STATUS_APPS}, changed, sleep, out)
     result, reports = {}, {}
     for pc in codes:

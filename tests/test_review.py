@@ -310,7 +310,48 @@ def test_summary_for_codes_with_and_without_entries(client):
     assert o["last_updated"]
     for empty in rows[1:]:   # no entries, or only deleted ones
         assert empty == {"project_code": empty["project_code"], "open": 0, "closed": 0,
-                         "rd_change_open": 0, "max_pdr_revision": None, "last_updated": None}
+                         "rd_change_open": 0, "open_pdr": 0, "closed_pdr": 0, "open_demo": 0, "closed_demo": 0,
+                         "max_pdr_revision": None, "last_updated": None}
+
+
+# ── V6 (B7.1): per-source summary counts ──────────────────────────────────────
+def summary_row(client, code):
+    return client.get("/api/review/summary", params={"codes": code}).json()["projects"][0]
+
+
+def test_summary_counts_per_source(client):
+    p1 = add(client, source="PDR").json()["review_id"]
+    add(client, source="PDR")
+    d1 = add(client, source="Demo batch", step_no=1).json()["review_id"]
+    add(client, source="Demo batch", step_no=2)
+    add(client, source="Demo batch", step_no=3)
+    for rid in (p1, d1):
+        respond(client, rid)
+        close(client, rid)
+    gone = add(client, source="Demo batch", step_no=9).json()["review_id"]
+    client.delete(f"/api/review/{gone}")          # never counted
+    r = summary_row(client, "O459E7")
+    assert (r["open_pdr"], r["closed_pdr"], r["open_demo"], r["closed_demo"]) == (1, 1, 2, 1)
+    assert (r["open"], r["closed"]) == (3, 2)       # the existing keys keep their meaning
+
+
+def test_summary_counts_with_only_pdr_entries(client):
+    rid = add(client, source="PDR").json()["review_id"]
+    respond(client, rid)
+    close(client, rid)
+    add(client, source="PDR")
+    r = summary_row(client, "O459E7")
+    assert (r["open_pdr"], r["closed_pdr"], r["open_demo"], r["closed_demo"]) == (1, 1, 0, 0)
+
+
+def test_summary_counts_with_only_demo_batch_entries(client):
+    for n in (1, 2, 3):
+        rid = add(client, source="Demo batch", step_no=n).json()["review_id"]
+        respond(client, rid)
+        close(client, rid)
+    r = summary_row(client, "O459E7")
+    assert (r["open_pdr"], r["closed_pdr"], r["open_demo"], r["closed_demo"]) == (0, 0, 0, 3)
+    assert (r["open"], r["closed"]) == (0, 3)
 
 
 def test_summary_route_is_not_captured_as_a_project_code(client):
