@@ -6,7 +6,6 @@ GET    /api/review/{project_code}     — entries (not deleted) + counts
 POST   /api/review                    — create an entry
 PATCH  /api/review/{review_id}        — action respond / close / reopen
 DELETE /api/review/{review_id}        — soft delete
-POST   /api/dev/migrate/sg-b7         — TEMPORARY one-shot table creation (remove after use)
 
 Writes only to ELNAnalytics.sg_review_log (sql/SG_B7_review_log.sql). Never calls Clappia.
 Sign-in as for /api/ai/notes: the dashboard sends the signed-in user's email (/.auth/me).
@@ -273,81 +272,6 @@ def patch_review(review_id: int, req: ReviewPatch):
             )
         conn.commit()
         return _fetch_entry(cur, review_id)
-    finally:
-        conn.close()
-
-
-# TEMPORARY: remove after the B7 table is created (24 Dec).
-# One-shot migration for sql/SG_B7_review_log.sql, same pattern as the AIE-407 endpoint (22 Jul): this App
-# Service reaches ELNAnalytics and Cloud Shell does not. Runs exactly the two idempotent batches of that file
-# (without USE / GO: the connection is already on ELNAnalytics); not a general SQL endpoint. Needs ?confirm=yes.
-SG_B7_CREATE_TABLE = """
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_review_log')
-BEGIN
-    CREATE TABLE sg_review_log (
-        review_id        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_review_log PRIMARY KEY,
-        project_code     NVARCHAR(20)  NOT NULL,
-        source           NVARCHAR(20)  NOT NULL
-                         CONSTRAINT CK_sg_review_log_source CHECK (source IN ('PDR', 'Demo batch')),
-        pdr_revision     INT           NULL,
-        step_no          INT           NULL,
-        step_text        NVARCHAR(500) NULL,
-        entry            NVARCHAR(MAX) NOT NULL,
-        deviation        BIT           NOT NULL CONSTRAINT DF_sg_review_log_deviation DEFAULT 0,
-        comments         NVARCHAR(MAX) NULL,
-        next_step        NVARCHAR(MAX) NULL,
-        rd_change_needed BIT           NOT NULL CONSTRAINT DF_sg_review_log_rd_change DEFAULT 0,
-        rd_response      NVARCHAR(MAX) NULL,
-        change_made      NVARCHAR(MAX) NULL,
-        status           NVARCHAR(10)  NOT NULL CONSTRAINT DF_sg_review_log_status DEFAULT 'Open'
-                         CONSTRAINT CK_sg_review_log_status CHECK (status IN ('Open', 'Closed')),
-        raised_by        NVARCHAR(200) NOT NULL,
-        answered_by      NVARCHAR(200) NULL,
-        closed_by        NVARCHAR(200) NULL,
-        created_at       DATETIME2     NOT NULL CONSTRAINT DF_sg_review_log_created DEFAULT SYSUTCDATETIME(),
-        updated_at       DATETIME2     NULL,
-        closed_at        DATETIME2     NULL,
-        is_deleted       BIT           NOT NULL CONSTRAINT DF_sg_review_log_deleted DEFAULT 0
-    );
-END
-"""
-
-SG_B7_CREATE_INDEX = """
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes
-    WHERE object_id = OBJECT_ID('sg_review_log') AND name = 'IX_sg_review_log_project_status'
-)
-BEGIN
-    CREATE INDEX IX_sg_review_log_project_status ON sg_review_log (project_code, status);
-END
-"""
-
-
-@router.post("/api/dev/migrate/sg-b7")
-def migrate_sg_b7(confirm: str = Query(default="")):
-    if confirm != "yes":
-        raise HTTPException(400, detail="Pass ?confirm=yes to run this migration.")
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute(SG_B7_CREATE_TABLE)
-        cur.execute(SG_B7_CREATE_INDEX)
-        conn.commit()
-        cur.execute("SELECT 1 FROM sys.tables WHERE name = 'sg_review_log'")
-        table_exists = cur.fetchone() is not None
-        cur.execute(
-            "SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('sg_review_log') "
-            "AND name = 'IX_sg_review_log_project_status'"
-        )
-        index_exists = cur.fetchone() is not None
-        cur.execute(
-            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
-            "WHERE TABLE_NAME = 'sg_review_log' ORDER BY ORDINAL_POSITION"
-        )
-        columns = [row[0] for row in cur.fetchall()]
-        return {"table_exists": table_exists, "index_exists": index_exists, "columns": columns}
-    except Exception as e:
-        raise HTTPException(500, detail=str(e))
     finally:
         conn.close()
 
