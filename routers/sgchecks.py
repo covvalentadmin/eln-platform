@@ -51,6 +51,7 @@ UNITS = {3: ("mass_mg", Decimal("1")),          # milligrams
 MIN_NAME_LEN = 4             # shorter product names: CAS match only (layer 1)
 COMMON_SHARE = Decimal("0.25")   # a key CAS used by more than 25% of all ELN projects is a common reagent
 STRONG_SCORE = 2.3           # AI Search reranker score marked "strong" (layer 3b)
+SEARCH_FALLBACK_TOP = 50     # B8.1: top read without the own-project filter when Azure rejects it
 MAX_KEY_CAS, MAX_TERMS, MIN_TERM_LEN = 20, 10, 3
 FIRST_EXPERIMENTS = 5
 SEARCH_TOP = 10
@@ -96,9 +97,10 @@ def _rows_to_dicts(cur):
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-def _search(query: str, top: int) -> list:
+def _search(query: str, top: int, exclude_project: Optional[str] = None) -> list:
     """AI Search (the routers/search.py index): semantic + vector hits. Imported here so this module needs no
-    Azure packages at import time; tests replace this function."""
+    Azure packages at import time; tests replace this function. exclude_project (B8.1): leave that project's
+    experiments out inside the query (the code is validated: capital letters and digits only, no quoting needed)."""
     from azure.identity import ManagedIdentityCredential
     from azure.search.documents import SearchClient
     from azure.search.documents.models import VectorizableTextQuery
@@ -106,6 +108,7 @@ def _search(query: str, top: int) -> list:
                           credential=ManagedIdentityCredential())
     results = client.search(
         search_text=query, top=top, query_type="semantic", semantic_configuration_name="eln-semantic",
+        filter=f"project_code ne '{exclude_project}'" if exclude_project else None,
         vector_queries=[VectorizableTextQuery(text=query, k_nearest_neighbors=50, fields="embedding",
                                               exhaustive=False)],
         select=["exp_number_full", "experiment_id", "project_code", "experiment_title"])
@@ -395,17 +398,31 @@ def _layer_semantic(req: DevRun, terms: list) -> dict:
     query = " ".join(x for x in [req.route_text or ""] + terms if x).strip()
     if not query:
         return {"query": "", "hits": [], "strong_count": 0, "note": "no route text or reaction terms"}
-    try:
-        raw = _search(query, SEARCH_TOP)
-    except Exception as e:  # the check still runs: the suggestion does not depend on this layer
+    notes = []
+    try:  # the check still runs on any failure: the suggestion does not depend on this layer
+        try:
+            raw = _search(query, SEARCH_TOP, exclude_project=req.project_code)
+        except Exception as e:
+            if type(e).__name__ != "HttpResponseError":   # azure.core.exceptions.HttpResponseError (not imported)
+                raise
+            # Azure rejected the filter (e.g. project_code not filterable): once more without it, post-filtered
+            raw = _search(query, SEARCH_FALLBACK_TOP)
+            notes.append(f"own-project filter unavailable: post-filtered top {SEARCH_FALLBACK_TOP}")
+            if raw and all((h.get("project_code") or "") == req.project_code for h in raw):
+                notes.append(f"all top {SEARCH_FALLBACK_TOP} hits are this project's own experiments")
+    except Exception as e:
         return {"query": query, "hits": [], "strong_count": 0, "error": f"AI Search unavailable: {e}"}
     hits = []
     for h in raw:
-        if (h.get("project_code") or "") == req.project_code:
+        if (h.get("project_code") or "") == req.project_code:   # safety net (the filter should already do this)
             continue
         score = h.get("reranker_score")
         hits.append({**h, "strong": score is not None and float(score) >= STRONG_SCORE})
-    return {"query": query, "hits": hits, "strong_count": sum(1 for h in hits if h["strong"])}
+    hits = hits[:SEARCH_TOP]
+    out = {"query": query, "hits": hits, "strong_count": sum(1 for h in hits if h["strong"])}
+    if notes:
+        out["note"] = "; ".join(notes)
+    return out
 
 
 def run_dev_check(cur, req: DevRun) -> dict:
@@ -753,6 +770,18 @@ def _norms_text(ln: dict) -> str:
             f"actual {n(ln.get('actual_kg_per_kg'))}, dev {dev:+.1f}% (out)")
 
 
+def _pass_text(h: dict) -> str:
+    """B8.1: the detail of a Pass check, e.g. "2 lines within ±10%; max deviation -0.4% (DCM)"."""
+    lines = h["lines"]
+    tol = format(_dec(h["tolerance_pct"]).normalize(), "f")
+    text = f"{len(lines)} line{'s' if len(lines) != 1 else ''} within ±{tol}%"
+    devs = [ln for ln in lines if ln.get("deviation_pct") is not None]
+    if devs:
+        top = max(devs, key=lambda ln: abs(_dec(ln["deviation_pct"])))   # first line wins a tie
+        text += f"; max deviation {_dec(top['deviation_pct']):+.1f}% ({top.get('rm_name') or top.get('cas_number')})"
+    return text
+
+
 @router.get("/api/sg/norms/summary")
 def norms_summary(codes: str = Query(..., description="Comma-separated project codes, at most 100")):
     wanted = _codes(codes)
@@ -773,7 +802,10 @@ def norms_summary(codes: str = Query(..., description="Comma-separated project c
         if not h:
             out.append({"project_code": c, "result": None, "finalised_at": None, "detail": None, "check_id": None})
             continue
-        detail = "; ".join(_norms_text(ln) for ln in h["lines"] if ln.get("within_tolerance") is False)
+        if h["result"] == "Pass":
+            detail = _pass_text(h)
+        else:
+            detail = "; ".join(_norms_text(ln) for ln in h["lines"] if ln.get("within_tolerance") is False)
         if len(detail) > DETAIL_MAX:
             detail = detail[:DETAIL_MAX - 1] + "…"
         out.append({"project_code": c, "result": h["result"], "finalised_at": h["finalised_at"],
@@ -886,7 +918,10 @@ def process_data(project_code: str):
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*) " + EXP_JOIN + "WHERE p.project_code = ?", project_code)
         total = int(cur.fetchone()[0] or 0)
-        cur.execute("SELECT e.experiment_id, e.exp_number_full, e.start_date, e.created_date, e.experiment_status "
+        cur.execute("SELECT e.experiment_id, e.exp_number_full, e.start_date, e.created_date, "
+                    "CASE e.experiment_status WHEN 1 THEN 'In Progress' WHEN 2 THEN 'Submitted' "
+                    "WHEN 3 THEN 'Approved' WHEN 4 THEN 'Rejected' WHEN 5 THEN 'Closed' WHEN 6 THEN 'Archived' "
+                    "ELSE CAST(e.experiment_status AS VARCHAR) END AS experiment_status "   # as routers/fetch.py
                     + EXP_JOIN + "WHERE p.project_code = ? "
                     "ORDER BY e.created_date DESC, e.experiment_id DESC OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY",
                     project_code, PROCESS_ROWS)
@@ -928,133 +963,3 @@ def process_data(project_code: str):
                     "with_yield": sum(1 for r in rows if r["crude_yield"] or r["purified_yield"]),
                     "with_purity": has("purity"), "with_procedure_steps": has("procedure_steps")}
     return {"project_code": project_code, "completeness": completeness, "experiments": rows}
-
-
-# TEMPORARY: remove after the B8 tables are created.
-# One-shot migration for sql/SG_B8_checks.sql, same pattern as the B7 and AIE-407 endpoints: this App Service
-# reaches ELNAnalytics and Cloud Shell does not. Runs exactly the five idempotent batches of that file (without
-# USE / GO: the connection is already on ELNAnalytics); not a general SQL endpoint. Needs ?confirm=yes.
-SG_B8_CREATE_DEV_CHECK = """
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_dev_check')
-BEGIN
-    CREATE TABLE sg_dev_check (
-        check_id         INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_dev_check PRIMARY KEY,
-        project_code     NVARCHAR(20)  NOT NULL,
-        product_name     NVARCHAR(300) NULL,
-        cas_number       NVARCHAR(50)  NULL,
-        key_cas          NVARCHAR(MAX) NULL,
-        reaction_terms   NVARCHAR(MAX) NULL,
-        route_text       NVARCHAR(MAX) NULL,
-        suggestion       NVARCHAR(20)  NOT NULL
-                         CONSTRAINT CK_sg_dev_check_suggestion CHECK (suggestion IN ('Development', 'Familiarization')),
-        evidence_json    NVARCHAR(MAX) NULL,
-        confirmed_type   NVARCHAR(20)  NULL
-                         CONSTRAINT CK_sg_dev_check_confirmed CHECK (confirmed_type IN ('Development', 'Familiarization')),
-        confirmed_by     NVARCHAR(200) NULL,
-        confirmed_at     DATETIME2     NULL,
-        note             NVARCHAR(MAX) NULL,
-        created_by       NVARCHAR(200) NOT NULL,
-        created_at       DATETIME2     NOT NULL CONSTRAINT DF_sg_dev_check_created DEFAULT SYSUTCDATETIME(),
-        is_deleted       BIT           NOT NULL CONSTRAINT DF_sg_dev_check_deleted DEFAULT 0
-    );
-END
-"""
-
-SG_B8_CREATE_NORMS_CHECK = """
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_norms_check')
-BEGIN
-    CREATE TABLE sg_norms_check (
-        check_id          INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_norms_check PRIMARY KEY,
-        project_code      NVARCHAR(20)   NOT NULL,
-        experiment_ids    NVARCHAR(MAX)  NULL,
-        tolerance_pct     DECIMAL(5,2)   NOT NULL CONSTRAINT DF_sg_norms_check_tol DEFAULT 10,
-        status            NVARCHAR(10)   NOT NULL CONSTRAINT DF_sg_norms_check_status DEFAULT 'Draft'
-                          CONSTRAINT CK_sg_norms_check_status CHECK (status IN ('Draft', 'Final')),
-        result            NVARCHAR(10)   NULL
-                          CONSTRAINT CK_sg_norms_check_result CHECK (result IN ('Pass', 'Fail')),
-        product_kg        DECIMAL(18,6)  NULL,
-        product_kg_source NVARCHAR(10)   NULL
-                          CONSTRAINT CK_sg_norms_check_pkg_src CHECK (product_kg_source IN ('ELN', 'typed')),
-        created_by        NVARCHAR(200)  NOT NULL,
-        created_at        DATETIME2      NOT NULL CONSTRAINT DF_sg_norms_check_created DEFAULT SYSUTCDATETIME(),
-        updated_at        DATETIME2      NULL,
-        finalised_by      NVARCHAR(200)  NULL,
-        finalised_at      DATETIME2      NULL,
-        is_deleted        BIT            NOT NULL CONSTRAINT DF_sg_norms_check_deleted DEFAULT 0
-    );
-END
-"""
-
-SG_B8_CREATE_NORMS_LINE = """
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_norms_line')
-BEGIN
-    CREATE TABLE sg_norms_line (
-        line_id              INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_norms_line PRIMARY KEY,
-        check_id             INT            NOT NULL
-                             CONSTRAINT FK_sg_norms_line_check REFERENCES sg_norms_check (check_id),
-        rm_name              NVARCHAR(300)  NULL,
-        cas_number           NVARCHAR(50)   NULL,
-        final_norm_kg_per_kg DECIMAL(18,6)  NULL,
-        eln_mass_mg          DECIMAL(18,4)  NULL,
-        eln_volume_ml        DECIMAL(18,4)  NULL,
-        density_g_per_ml     DECIMAL(10,4)  NULL,
-        actual_kg            DECIMAL(18,6)  NULL,
-        actual_kg_source     NVARCHAR(10)   NULL
-                             CONSTRAINT CK_sg_norms_line_src CHECK (actual_kg_source IN ('ELN', 'typed')),
-        actual_kg_per_kg     DECIMAL(18,6)  NULL,
-        deviation_pct        DECIMAL(18,4)  NULL,
-        within_tolerance     BIT            NULL
-    );
-END
-"""
-
-SG_B8_INDEX_DEV_CHECK = """
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes
-    WHERE object_id = OBJECT_ID('sg_dev_check') AND name = 'IX_sg_dev_check_project'
-)
-BEGIN
-    CREATE INDEX IX_sg_dev_check_project ON sg_dev_check (project_code);
-END
-"""
-
-SG_B8_INDEX_NORMS_CHECK = """
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes
-    WHERE object_id = OBJECT_ID('sg_norms_check') AND name = 'IX_sg_norms_check_project'
-)
-BEGIN
-    CREATE INDEX IX_sg_norms_check_project ON sg_norms_check (project_code);
-END
-"""
-
-SG_B8_BATCHES = (SG_B8_CREATE_DEV_CHECK, SG_B8_CREATE_NORMS_CHECK, SG_B8_CREATE_NORMS_LINE, SG_B8_INDEX_DEV_CHECK, SG_B8_INDEX_NORMS_CHECK)
-SG_B8_TABLES = ("sg_dev_check", "sg_norms_check", "sg_norms_line")
-SG_B8_INDEXES = (("sg_dev_check", "IX_sg_dev_check_project"), ("sg_norms_check", "IX_sg_norms_check_project"))
-
-
-@router.post("/api/dev/migrate/sg-b8")
-def migrate_sg_b8(confirm: str = Query(default="")):
-    if confirm != "yes":
-        raise HTTPException(400, detail="Pass ?confirm=yes to run this migration.")
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        for batch in SG_B8_BATCHES:
-            cur.execute(batch)
-        conn.commit()
-        tables = {}
-        for t in SG_B8_TABLES:
-            cur.execute("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = ? "
-                        "ORDER BY ORDINAL_POSITION", t)
-            tables[t] = [row[0] for row in cur.fetchall()]
-        indexes = {}
-        for t, ix in SG_B8_INDEXES:
-            cur.execute("SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(?) AND name = ?", t, ix)
-            indexes[ix] = cur.fetchone() is not None
-        return {"tables": {t: {"exists": bool(cols), "columns": cols} for t, cols in tables.items()},
-                "indexes": indexes}
-    except Exception as e:
-        raise HTTPException(500, detail=str(e))
-    finally:
-        conn.close()

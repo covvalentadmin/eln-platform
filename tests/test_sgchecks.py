@@ -176,8 +176,8 @@ def db(monkeypatch):
     conn.sql_log = []
     searches = []
 
-    def fake_search(q, top):
-        searches.append((q, top))
+    def fake_search(q, top, exclude_project=None):
+        searches.append((q, top, exclude_project))
         return [dict(h) for h in SEARCH_HITS]
 
     monkeypatch.setattr(sgchecks, "_get_conn", lambda: FakeConn(conn, conn.sql_log))
@@ -256,7 +256,7 @@ def test_run_layer3_keywords_and_semantic(client, db):
     sem = j["same_reaction_type"]["semantic"]
     assert [h["project_code"] for h in sem["hits"]] == ["C300E1", "E500E1"]   # own project dropped
     assert [h["strong"] for h in sem["hits"]] == [True, False]                # 2.3 is strong
-    assert db.searches == [("Nitration then methylation nitration", 10)]
+    assert db.searches == [("Nitration then methylation nitration", 10, "H003E2")]   # own project filtered
     # similar chemistry: B200E1 (layers 2 and 3a), C300E1 (3b strong); E500E1 is weak only
     assert j["similar_chemistry"] == 2
 
@@ -267,12 +267,61 @@ def test_run_keyword_term_matches_material_names(client):
 
 
 def test_run_search_failure_keeps_the_check(client, monkeypatch):
-    def boom(q, top):
+    calls = []
+
+    def boom(q, top, exclude_project=None):
+        calls.append(exclude_project)
         raise RuntimeError("index down")
     monkeypatch.setattr(sgchecks, "_search", boom)
     j = client.post("/api/sg/dev-check/run", json=run_body()).json()
     assert "AI Search unavailable: index down" in j["same_reaction_type"]["semantic"]["error"]
     assert j["suggestion"] == "Familiarization"
+    assert calls == ["H003E2"]                                  # not a filter rejection: no retry
+
+
+class HttpResponseError(Exception):
+    """Stand-in for azure.core.exceptions.HttpResponseError (matched by class name)."""
+
+
+def test_run_search_filter_rejected_falls_back_to_post_filtered_top_50(client, monkeypatch):
+    calls = []
+    own = [{"project_code": "H003E2", "exp_number_full": f"R&D/H003E2/{i}", "reranker_score": 3.0}
+           for i in range(12)]
+    other = [{"project_code": f"X{i:03d}E1", "exp_number_full": f"R&D/X{i:03d}E1/1", "reranker_score": 2.5}
+             for i in range(15)]
+
+    def fake(q, top, exclude_project=None):
+        calls.append((top, exclude_project))
+        if exclude_project:
+            raise HttpResponseError("Invalid expression: project_code is not filterable")
+        return own + other
+    monkeypatch.setattr(sgchecks, "_search", fake)
+    sem = client.post("/api/sg/dev-check/run", json=run_body()).json()["same_reaction_type"]["semantic"]
+    assert calls == [(10, "H003E2"), (50, None)]
+    assert len(sem["hits"]) == 10 and all(h["project_code"] != "H003E2" for h in sem["hits"])
+    assert sem["hits"][0]["project_code"] == "X000E1" and sem["strong_count"] == 10
+    assert sem["note"] == "own-project filter unavailable: post-filtered top 50"
+    assert "error" not in sem
+
+
+def test_run_search_fallback_with_only_own_hits(client, monkeypatch):
+    def fake(q, top, exclude_project=None):
+        if exclude_project:
+            raise HttpResponseError("not filterable")
+        return [{"project_code": "H003E2", "exp_number_full": "R&D/H003E2/1", "reranker_score": 3.0}]
+    monkeypatch.setattr(sgchecks, "_search", fake)
+    sem = client.post("/api/sg/dev-check/run", json=run_body()).json()["same_reaction_type"]["semantic"]
+    assert sem["hits"] == [] and "all top 50 hits are this project's own experiments" in sem["note"]
+
+
+def test_run_search_fallback_failure_is_an_error(client, monkeypatch):
+    def fake(q, top, exclude_project=None):
+        if exclude_project:
+            raise HttpResponseError("not filterable")
+        raise RuntimeError("index down")
+    monkeypatch.setattr(sgchecks, "_search", fake)
+    sem = client.post("/api/sg/dev-check/run", json=run_body()).json()["same_reaction_type"]["semantic"]
+    assert sem["hits"] == [] and sem["error"] == "AI Search unavailable: index down"
 
 
 def test_run_saves_nothing(client, db):
@@ -500,7 +549,24 @@ def test_norms_summary_only_final_and_detail(client):
     client.patch(f"/api/sg/norms/{cid}", json={"action": "finalise", "finalised_by": RD})
     s = client.get("/api/sg/norms/summary?codes=H003E2").json()["projects"][0]
     assert s["result"] == "Fail" and s["finalised_at"]
-    assert s["detail"] == "4-Fluorophenol: norm 7, actual 8.982036, dev +28.3% (out)"
+    assert s["detail"] == "4-Fluorophenol: norm 7, actual 8.982036, dev +28.3% (out)"   # Fail: unchanged
+
+
+def test_norms_summary_detail_on_pass(client):
+    cid = create_norms(client).json()["check_id"]           # deviations -0.1996% and -0.4491%
+    client.patch(f"/api/sg/norms/{cid}", json={"action": "finalise", "finalised_by": RD})
+    s = client.get("/api/sg/norms/summary?codes=H003E2").json()["projects"][0]
+    assert s["result"] == "Pass"
+    assert s["detail"] == "2 lines within ±10%; max deviation -0.4% (DCM)"
+
+
+def test_norms_summary_pass_detail_uses_the_largest_absolute_deviation_and_cas(client):
+    lines = [{"rm_name": "A", "final_norm_kg_per_kg": 1.0, "actual_kg": 1.05, "actual_kg_source": "typed"},
+             {"cas_number": "64-17-5", "final_norm_kg_per_kg": 1.0, "actual_kg": 0.93, "actual_kg_source": "typed"}]
+    cid = create_norms(client, lines=lines, product_kg=1.0, tolerance_pct=7.5).json()["check_id"]
+    client.patch(f"/api/sg/norms/{cid}", json={"action": "finalise", "finalised_by": RD})
+    s = client.get("/api/sg/norms/summary?codes=H003E2").json()["projects"][0]
+    assert s["detail"] == "2 lines within ±7.5%; max deviation -7.0% (64-17-5)"
 
 
 def test_norms_summary_detail_cut_at_1000_characters(client):
@@ -534,6 +600,7 @@ def test_process_data_rows_and_completeness(client):
     e1 = j["experiments"][1]
     assert e1["dry_wt_mg"] == 83500 and e1["purified_yield"] == 41.75 and e1["purity"] == 98.5
     assert e1["procedure_steps"] == 3 and e1["max_temperature"] == 30.0           # header row ignored
+    assert e1["status"] == "Submitted"                                            # status 2, named as fetch.py
     assert j["completeness"] == {"experiments": 2, "total_experiments": 2, "truncated": False,
                                  "with_dry_weight": 1, "with_yield": 1, "with_purity": 1,
                                  "with_procedure_steps": 1}
@@ -548,6 +615,14 @@ def test_process_data_cap_200(client, db):
     assert len(j["experiments"]) == 200
     assert j["completeness"]["total_experiments"] == 205 and j["completeness"]["truncated"] is True
     assert j["experiments"][0]["exp_number_full"] == "R&D/D400E1/204"
+
+
+def test_process_data_status_names(client, db):
+    db.execute("UPDATE eln_experiments SET experiment_status = 6 WHERE experiment_id = 10")
+    db.execute("UPDATE eln_experiments SET experiment_status = 9 WHERE experiment_id = 11")
+    db.commit()
+    st = {e["exp_number_full"]: e["status"] for e in client.get("/api/sg/process-data/H003E2").json()["experiments"]}
+    assert st == {"R&D/H003E2/1": "Archived", "R&D/H003E2/2": "9"}   # outside 1-6: the raw value
 
 
 @pytest.mark.parametrize("texts,expected", [
