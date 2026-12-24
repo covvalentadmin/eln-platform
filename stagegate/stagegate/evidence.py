@@ -16,13 +16,17 @@ from typing import Optional
 
 from stagegate import fields
 from stagegate.fields import available, iso_date, parse_date
-from stagegate.profiles import (EM_NOT_CAPTURED, GATE2_FIELDS, P2_UPLOADS, PD_FIELDS, PILOT, PILOT_COA, PILOT_RECOVERY,
-                                PILOT_YIELD, PROCESS_DESIGN, PROJECT_TRACKER, PT_PILOT_BUDGET, PT_SAMPLE_BUDGET,
-                                RD_NORMS_DATE, RD_NORMS_STATUS, RD_UPDATE, SOURCING, SR_COA, SR_COA_PASS, SR_QC,
-                                SR_STAGE, SR_STAGES, SR_SUMMARY, record_url, value)
+from stagegate.profiles import (EM_NOT_CAPTURED, GATE2_FIELDS, NORMS_FAIL, NORMS_PASS, P2_UPLOADS, PD_FIELDS, PILOT,
+                                PILOT_COA, PILOT_RECOVERY, PILOT_YIELD, PROCESS_DESIGN, PROJECT_TRACKER,
+                                PT_PILOT_BUDGET, PT_SAMPLE_BUDGET, RD_NORMS_DATE, RD_NORMS_STATUS, RD_UPDATE, SOURCING,
+                                SR_COA, SR_COA_PASS, SR_QC, SR_STAGE, SR_STAGES, SR_SUMMARY, record_url, value)
+from stagegate.review_log import DASHBOARD_URL, OLD_API_TEXT, UNREACHABLE_TEXT, Counts
 
-NOT_BUILT = "source not built yet"
+NOT_BUILT = "source not built yet"            # no field ID / source exists yet
+NOT_AVAILABLE = "not available yet"           # V6: the field exists in the app's v2, which is not live yet
 APPROVED_NORMS = "Approved"
+NORMS_NOT_RUN = "ELN norms check not run yet (B8)"
+NO_DEMO = "no demo-batch entries in the ELN review log"
 
 
 @dataclasses.dataclass
@@ -80,6 +84,11 @@ def _num(x) -> Optional[float]:
 def _short(text: str, n: int = 80) -> str:
     text = " ".join(text.split())
     return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def first_chars(text, n: int) -> str:
+    """The first n characters of a text, whitespace collapsed (V6: Note and evidence excerpts)."""
+    return " ".join(str(text or "").split())[:n]
 
 
 def one(records: list, label: str):
@@ -152,11 +161,22 @@ def _pd(name: str) -> Optional[str]:
     return PD_FIELDS[name]
 
 
-def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
-    """item_id -> Closure for the G3 items with a source. P-1 and P-10 have none (manual: not in the result)."""
+def review_problem(review) -> str:
+    """Why the review counts cannot decide P-4 / P-5 ("" when they can). review: review_log.Counts, or None when
+    the ELN review log is unreachable (or was not read)."""
+    if not isinstance(review, Counts):
+        return UNREACHABLE_TEXT
+    return "" if review.per_source else OLD_API_TEXT
+
+
+def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None, review: Optional[Counts] = None) -> dict:
+    """item_id -> Closure for the G3 items with a source. P-1 and P-10 have none (manual: not in the result).
+    V6: review = the project's ELN review-log counts (review_log.Counts; None = unreachable): P-4 adds the PDR
+    queries and is ready only with none open; P-5 is decided by the demo-batch entries."""
     res = {}
     rec, prob = one(pd, "Process Design")
     pd_url = _url(PROCESS_DESIGN, rec)
+    rv_prob = review_problem(review)
 
     def pd_rule(item, names, closed_fn, text_fn):
         if any(_pd(n) is None for n in names):
@@ -167,7 +187,7 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
             res[item] = Closure(False, prob)
             return
         if _missing("Process Design", rec, ids, out):
-            res[item] = Closure(None, NOT_BUILT)
+            res[item] = Closure(None, NOT_AVAILABLE)
             return
         res[item] = Closure(closed_fn(), text_fn(), url=pd_url)
 
@@ -175,11 +195,32 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
     pd_rule("P-2", P2_UPLOADS, lambda: all(_txt(rec, _pd(n)) for n in P2_UPLOADS),
             lambda: "present: " + (", ".join(n for n in P2_UPLOADS if _txt(rec, _pd(n))) or "none")
             + "; missing: " + (", ".join(n for n in P2_UPLOADS if not _txt(rec, _pd(n))) or "none"))
-    # P-3: Final RM norms to Supply result (B8, manual). P-5: manual; the review fields are shown in status only.
-    pd_rule("P-3", ("norms_result",), lambda: None, lambda: "")
-    pd_rule("P-5", ("pdr_review_rounds", "pdr_open_comments"), lambda: None,
-            lambda: (f"pdr_review_rounds {_txt(rec, 'pdr_review_rounds') or 'empty'}; pdr_open_comments "
-                     + (repr(_short(_txt(rec, 'pdr_open_comments'))) if _txt(rec, "pdr_open_comments") else "empty")))
+    # P-3 (V6): the ELN norms check (B8) on Process Design v2: Pass closes it, Fail shows the detail, empty: not run
+    def norms_text():
+        r = _txt(rec, _pd("norms_result"))
+        if r == NORMS_PASS:
+            return "ELN norms check Pass"
+        if r == NORMS_FAIL:
+            detail = first_chars(_txt(rec, _pd("norms_detail")), 200)
+            return "ELN norms check Fail" + (f": {detail}" if detail else "")
+        return NORMS_NOT_RUN if not r else f"ELN norms check {r!r}"
+    pd_rule("P-3", ("norms_result", "norms_detail"), lambda: _txt(rec, _pd("norms_result")) == NORMS_PASS,
+            norms_text)
+    # P-5 (V6): the demo-batch entries of the ELN review log (works before Process Design v2 is live); the
+    # pdr_review_rounds / pdr_open_comments text follows when the record carries those fields
+    pd_text = ""
+    if rec is not None and all(available("Process Design", rec, _pd(n))
+                               for n in ("pdr_review_rounds", "pdr_open_comments")):
+        pd_text = (f"; pdr_review_rounds {_txt(rec, 'pdr_review_rounds') or 'empty'}; pdr_open_comments "
+                   + (repr(_short(_txt(rec, 'pdr_open_comments'))) if _txt(rec, "pdr_open_comments") else "empty"))
+    if rv_prob:
+        res["P-5"] = Closure(None, rv_prob + pd_text)
+    elif review.open_demo + review.closed_demo == 0:
+        res["P-5"] = Closure(False, NO_DEMO + pd_text, url=DASHBOARD_URL)
+    else:
+        res["P-5"] = Closure(review.open_demo == 0 and review.closed_demo >= 1,
+                             f"Demo batch log (ELN): {review.closed_demo} closed, {review.open_demo} open" + pd_text,
+                             url=DASHBOARD_URL)
     # P-4 (Critical): pdr_status = Approved; the PDR signatures are listed
     pd_rule("P-4", ("pdr_status", "pdr_approved_date", "pdr_rd_sign", "pdr_pe_sign"),
             lambda: _txt(rec, "pdr_status") == "Approved",
@@ -203,6 +244,15 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
         c = res.get(item)
         if c and c.closed is not None:
             res[item] = Closure(None, c.evidence, ready=bool(c.closed), url=c.url)
+    # P-4 (V6): the PDR queries of the ELN review log; ready only when pdr_status = Approved AND none is open
+    c = res["P-4"]
+    if c.evidence not in (NOT_BUILT, NOT_AVAILABLE):
+        if rv_prob:
+            res["P-4"] = Closure(None, f"{c.evidence}; PDR queries (ELN): {rv_prob}", ready=False, url=c.url)
+        else:
+            res["P-4"] = Closure(None, f"{c.evidence}; PDR queries (ELN): {review.open_pdr} open, "
+                                       f"{review.closed_pdr} closed",
+                                 ready=c.ready and review.open_pdr == 0, url=c.url)
 
     # P-7: pilot budget file + PM signature on Project Tracker
     budget, sign, sign_date = PT_PILOT_BUDGET

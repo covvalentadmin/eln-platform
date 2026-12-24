@@ -39,7 +39,7 @@ PROJECT_QUERY = "PRO348491"     # 1. Project Query: status category guard
 TASK_TRACKER = "RUB799831"      # read only: post-write check that no workflow created tasks
 # V5 (IDs from the saved app definitions, 24 Dec 2026)
 RD_UPDATE = "PRO965413"         # 2. R&D Update: G1-09 (norms_status); backfill-flags --app rd
-PROCESS_DESIGN = "QPG427984"    # Process Design: G3 auto-evidence (read only)
+PROCESS_DESIGN = "QPG427984"    # Process Design: G3 auto-evidence; V6 writes open_revie / closed_rev (B4)
 SOURCING = "CVB534684"          # Sourcing Readiness: sr_lines_pass / sr_ready_* (SOURCING_WRITES_LIVE)
 PILOT = "LAB467963"             # 4. Pilot: P-9 batch yields; backfill-flags --app pilot
 APP_LABELS = {PROJECT_TRACKER: "Project Tracker", CHECKLIST: "Checklist", LAB_SCALE: "Lab Scale",
@@ -135,8 +135,17 @@ PD_FIELDS = {
     "pdr_open_comments": "pdr_open_comments", "pdr_review_rounds": "pdr_review_rounds",          # P-5 (shown only)
     "tech_trans_1": "tech_trans_1", "closure_re": "closure_re",                 # GATE-2 files
     "close_pe_sign": "close_pe_sign", "close_rd_sign": "close_rd_sign",         # GATE-2 signatures (no EM field)
-    "norms_result": None,                                                       # P-3 (B8)
+    # V6 (24 Dec): P-3 reads the ELN norms check (filled by B8); status writes the review-log counts (B4)
+    "norms_result": "eln_norms_", "norms_detail": "eln_norms__1",               # P-3: "Pass"/"Fail" + detail text
+    "review_open": "open_revie", "review_closed": "closed_rev",                 # B4: ELN review-log counts
 }
+NORMS_PASS, NORMS_FAIL = "Pass", "Fail"
+# V6 (B4): the only Process Design fields any command writes (status, PD_REVIEW_WRITES_LIVE, Process Design v2 live)
+PD_WRITES = frozenset({PD_FIELDS["review_open"], PD_FIELDS["review_closed"]})
+# V6 (B4) safety rule, always on (as LS_SEND_TO_SUPPLY): the Process Design edit workflow runs these branches on
+# every edit. A record holding any of them is never written. (field, value)
+PD_REFIRE = (("equipment_", "Yes"), ("send_final", "Yes"), ("send_mappi", "Yes"), ("send_mappi_1", "Yes"),
+             ("send_to_bd", "Yes"), ("overheads__2", "Yes"), ("project_ca", "Solvent Recovery"))
 PD_STATUSES = ("Draft", "In review", "Approved")
 GATE2_FIELDS = ("tech_trans_1", "closure_re", "close_pe_sign", "close_rd_sign")
 EM_NOT_CAPTURED = "EM sign-off not captured in Clappia"
@@ -225,6 +234,7 @@ ALLOWED = {
     ("engine", "edit", LAB_SCALE): LS_WRITES,
     ("engine", "edit", SOURCING): SR_WRITES,          # V5; live only with SOURCING_WRITES_LIVE
     ("engine", "edit", CHECKLIST): CHECKLIST_EDITS,   # V5; live only with CHECKLIST_EDITS_LIVE
+    ("engine", "edit", PROCESS_DESIGN): PD_WRITES,    # V6; live only with v2 live and PD_REVIEW_WRITES_LIVE
     ("baseline", "create", CHECKLIST): CHECKLIST_FIELDS,
     ("baseline", "edit", PROJECT_TRACKER): BASELINE_PT_WRITES,
     ("seed", "edit", PROJECT_TRACKER): SEED_PT_WRITES,

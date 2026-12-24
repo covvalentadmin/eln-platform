@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 import test_crams as tc
+from stagegate.review_log import Counts
 from stagegate import backfill, crams, evidence, fields
 from stagegate.backfill import BROKEN_KEY, RULES, key_for, plan_record, run_backfill
 from stagegate.clappia import ClappiaClient, ClappiaError
@@ -377,10 +378,10 @@ def test_g3_evidence_rules():
                   pd_opt_report=REF1, tech_trans_1=REF1)]
     pilot = [raw(batch_yield=["81.5", "83", "80"], batch_recovery=["90", "92", None], batch_coa=["c1", None, "c3"])]
     r = evidence.g3_evidence(raw(budget_pilot_file=None, pm_sign_pilot=None, pm_sign_pilot_date=None), pd_, [], pilot,
-                             io.StringIO())
+                             io.StringIO(), review=Counts())        # V6: P-4 also needs no PDR query open
     assert r["P-2"].closed is False and "present: pd_opt_report" in r["P-2"].evidence
-    assert r["P-3"].manual and r["P-3"].evidence == evidence.NOT_BUILT
-    assert r["P-5"].manual
+    assert r["P-3"].manual and r["P-3"].evidence == evidence.NOT_AVAILABLE     # V6: eln_norms_ is a v2 field
+    assert r["P-5"].closed is False and r["P-5"].evidence.startswith(evidence.NO_DEMO)   # V6: from the ELN log
     assert r["P-4"].manual and r["P-4"].ready and "pdr_rd_sign signed; pdr_pe_sign missing" in r["P-4"].evidence
     assert r["P-6"].closed is True and r["P-6"].evidence == "pfd_ack_sign signed 2026-12-20"
     assert r["GATE-2"].manual and not r["GATE-2"].ready and "closure_re (Closure Report) empty" in r["GATE-2"].evidence

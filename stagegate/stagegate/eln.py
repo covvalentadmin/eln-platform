@@ -38,6 +38,31 @@ def http_get_json(url: str, timeout: float):
         return json.loads(resp.read().decode("utf-8"))
 
 
+# V6: ELN API calls are counted apart from Clappia calls (the Clappia quota does not cover them) and printed by
+# every command as "ELN API calls this run: n", next to the Clappia line.
+_eln_calls = 0
+
+
+def counted_get(url: str, timeout: float):
+    """http_get_json (looked up at call time, so tests can replace it), counted as one ELN API call."""
+    global _eln_calls
+    _eln_calls += 1
+    return http_get_json(url, timeout)
+
+
+def reset_eln_count() -> None:
+    global _eln_calls
+    _eln_calls = 0
+
+
+def eln_count() -> int:
+    return _eln_calls
+
+
+def eln_count_line() -> str:
+    return f"ELN API calls this run: {_eln_calls}"
+
+
 def base_url(env: Optional[dict] = None) -> str:
     """ELN_API_BASE (environment / .env), else DEFAULT_BASE."""
     e = os.environ if env is None else env
@@ -46,7 +71,7 @@ def base_url(env: Optional[dict] = None) -> str:
 
 class ElnClient:
     def __init__(self, base: str = DEFAULT_BASE, get=None, timeout: float = 30.0):
-        self.base, self.get, self.timeout = base.rstrip("/"), get or http_get_json, timeout
+        self.base, self.get, self.timeout = base.rstrip("/"), get or counted_get, timeout
 
     def url(self, code: str) -> str:
         return f"{self.base}/api/experiments?" + urllib.parse.urlencode({"project_code": code, "limit": LIMIT})

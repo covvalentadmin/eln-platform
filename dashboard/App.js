@@ -440,7 +440,7 @@ function ProjectExperimentsView({ project, user, onBack, onSelectExperiment }) {
 
 // ── Stage-gate review log (B7) ────────────────────────────────────────────────
 // PDR queries and demo-batch observations; R&D responds, the raiser closes. The open/closed counts
-// feed stage-gate item P-3 (read by the stage-gate script via /api/review/summary).
+// feed stage-gate items P-4 (PDR queries) and P-5 (demo batch) (read by the stage-gate script via /api/review/summary).
 const REVIEW_CODE_RE = /^[A-Z0-9]{4,12}$/;
 const EMPTY_REVIEW_FORM = { source: 'PDR', pdr_revision: '', step_no: '', step_text: '', entry: '', deviation: false, comments: '', next_step: '' };
 const EMPTY_RESPOND_FORM = { rd_response: '', change_made: '', rd_change_needed: false };
@@ -646,7 +646,7 @@ function ReviewView({ user }) {
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: C.white }}>
       <div style={{ padding: '24px 28px 16px', borderBottom: `2px solid ${C.ice}`, flexShrink: 0 }}>
         <h2 style={{ color: C.navy, fontFamily: FONT, fontSize: '20px', fontWeight: 800, margin: 0 }}>Stage-gate review</h2>
-        <div style={{ color: C.textDim, fontFamily: FONT, fontSize: '12px', marginTop: '3px', marginBottom: '12px' }}>PDR queries and demo-batch observations per project (stage-gate item P-3)</div>
+        <div style={{ color: C.textDim, fontFamily: FONT, fontSize: '12px', marginTop: '3px', marginBottom: '12px' }}>PDR queries and demo-batch observations per project (stage-gate items P-4 (PDR queries) and P-5 (demo batch))</div>
         <form onSubmit={e => { e.preventDefault(); if (valid) setActive(code); }} style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
           <input value={code} onChange={e => setCode(e.target.value.toUpperCase().trim())} placeholder="Project code, e.g. O459E7" maxLength={12}
             style={{ background: C.ice, border: `1.5px solid ${C.border}`, borderRadius: '6px', padding: '8px 14px', color: C.blue, fontFamily: FONT, fontSize: '13px', width: '220px', outline: 'none' }} />
