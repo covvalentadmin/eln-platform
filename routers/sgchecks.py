@@ -928,3 +928,133 @@ def process_data(project_code: str):
                     "with_yield": sum(1 for r in rows if r["crude_yield"] or r["purified_yield"]),
                     "with_purity": has("purity"), "with_procedure_steps": has("procedure_steps")}
     return {"project_code": project_code, "completeness": completeness, "experiments": rows}
+
+
+# TEMPORARY: remove after the B8 tables are created.
+# One-shot migration for sql/SG_B8_checks.sql, same pattern as the B7 and AIE-407 endpoints: this App Service
+# reaches ELNAnalytics and Cloud Shell does not. Runs exactly the five idempotent batches of that file (without
+# USE / GO: the connection is already on ELNAnalytics); not a general SQL endpoint. Needs ?confirm=yes.
+SG_B8_CREATE_DEV_CHECK = """
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_dev_check')
+BEGIN
+    CREATE TABLE sg_dev_check (
+        check_id         INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_dev_check PRIMARY KEY,
+        project_code     NVARCHAR(20)  NOT NULL,
+        product_name     NVARCHAR(300) NULL,
+        cas_number       NVARCHAR(50)  NULL,
+        key_cas          NVARCHAR(MAX) NULL,
+        reaction_terms   NVARCHAR(MAX) NULL,
+        route_text       NVARCHAR(MAX) NULL,
+        suggestion       NVARCHAR(20)  NOT NULL
+                         CONSTRAINT CK_sg_dev_check_suggestion CHECK (suggestion IN ('Development', 'Familiarization')),
+        evidence_json    NVARCHAR(MAX) NULL,
+        confirmed_type   NVARCHAR(20)  NULL
+                         CONSTRAINT CK_sg_dev_check_confirmed CHECK (confirmed_type IN ('Development', 'Familiarization')),
+        confirmed_by     NVARCHAR(200) NULL,
+        confirmed_at     DATETIME2     NULL,
+        note             NVARCHAR(MAX) NULL,
+        created_by       NVARCHAR(200) NOT NULL,
+        created_at       DATETIME2     NOT NULL CONSTRAINT DF_sg_dev_check_created DEFAULT SYSUTCDATETIME(),
+        is_deleted       BIT           NOT NULL CONSTRAINT DF_sg_dev_check_deleted DEFAULT 0
+    );
+END
+"""
+
+SG_B8_CREATE_NORMS_CHECK = """
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_norms_check')
+BEGIN
+    CREATE TABLE sg_norms_check (
+        check_id          INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_norms_check PRIMARY KEY,
+        project_code      NVARCHAR(20)   NOT NULL,
+        experiment_ids    NVARCHAR(MAX)  NULL,
+        tolerance_pct     DECIMAL(5,2)   NOT NULL CONSTRAINT DF_sg_norms_check_tol DEFAULT 10,
+        status            NVARCHAR(10)   NOT NULL CONSTRAINT DF_sg_norms_check_status DEFAULT 'Draft'
+                          CONSTRAINT CK_sg_norms_check_status CHECK (status IN ('Draft', 'Final')),
+        result            NVARCHAR(10)   NULL
+                          CONSTRAINT CK_sg_norms_check_result CHECK (result IN ('Pass', 'Fail')),
+        product_kg        DECIMAL(18,6)  NULL,
+        product_kg_source NVARCHAR(10)   NULL
+                          CONSTRAINT CK_sg_norms_check_pkg_src CHECK (product_kg_source IN ('ELN', 'typed')),
+        created_by        NVARCHAR(200)  NOT NULL,
+        created_at        DATETIME2      NOT NULL CONSTRAINT DF_sg_norms_check_created DEFAULT SYSUTCDATETIME(),
+        updated_at        DATETIME2      NULL,
+        finalised_by      NVARCHAR(200)  NULL,
+        finalised_at      DATETIME2      NULL,
+        is_deleted        BIT            NOT NULL CONSTRAINT DF_sg_norms_check_deleted DEFAULT 0
+    );
+END
+"""
+
+SG_B8_CREATE_NORMS_LINE = """
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'sg_norms_line')
+BEGIN
+    CREATE TABLE sg_norms_line (
+        line_id              INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_sg_norms_line PRIMARY KEY,
+        check_id             INT            NOT NULL
+                             CONSTRAINT FK_sg_norms_line_check REFERENCES sg_norms_check (check_id),
+        rm_name              NVARCHAR(300)  NULL,
+        cas_number           NVARCHAR(50)   NULL,
+        final_norm_kg_per_kg DECIMAL(18,6)  NULL,
+        eln_mass_mg          DECIMAL(18,4)  NULL,
+        eln_volume_ml        DECIMAL(18,4)  NULL,
+        density_g_per_ml     DECIMAL(10,4)  NULL,
+        actual_kg            DECIMAL(18,6)  NULL,
+        actual_kg_source     NVARCHAR(10)   NULL
+                             CONSTRAINT CK_sg_norms_line_src CHECK (actual_kg_source IN ('ELN', 'typed')),
+        actual_kg_per_kg     DECIMAL(18,6)  NULL,
+        deviation_pct        DECIMAL(18,4)  NULL,
+        within_tolerance     BIT            NULL
+    );
+END
+"""
+
+SG_B8_INDEX_DEV_CHECK = """
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE object_id = OBJECT_ID('sg_dev_check') AND name = 'IX_sg_dev_check_project'
+)
+BEGIN
+    CREATE INDEX IX_sg_dev_check_project ON sg_dev_check (project_code);
+END
+"""
+
+SG_B8_INDEX_NORMS_CHECK = """
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE object_id = OBJECT_ID('sg_norms_check') AND name = 'IX_sg_norms_check_project'
+)
+BEGIN
+    CREATE INDEX IX_sg_norms_check_project ON sg_norms_check (project_code);
+END
+"""
+
+SG_B8_BATCHES = (SG_B8_CREATE_DEV_CHECK, SG_B8_CREATE_NORMS_CHECK, SG_B8_CREATE_NORMS_LINE, SG_B8_INDEX_DEV_CHECK, SG_B8_INDEX_NORMS_CHECK)
+SG_B8_TABLES = ("sg_dev_check", "sg_norms_check", "sg_norms_line")
+SG_B8_INDEXES = (("sg_dev_check", "IX_sg_dev_check_project"), ("sg_norms_check", "IX_sg_norms_check_project"))
+
+
+@router.post("/api/dev/migrate/sg-b8")
+def migrate_sg_b8(confirm: str = Query(default="")):
+    if confirm != "yes":
+        raise HTTPException(400, detail="Pass ?confirm=yes to run this migration.")
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        for batch in SG_B8_BATCHES:
+            cur.execute(batch)
+        conn.commit()
+        tables = {}
+        for t in SG_B8_TABLES:
+            cur.execute("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = ? "
+                        "ORDER BY ORDINAL_POSITION", t)
+            tables[t] = [row[0] for row in cur.fetchall()]
+        indexes = {}
+        for t, ix in SG_B8_INDEXES:
+            cur.execute("SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(?) AND name = ?", t, ix)
+            indexes[ix] = cur.fetchone() is not None
+        return {"tables": {t: {"exists": bool(cols), "columns": cols} for t, cols in tables.items()},
+                "indexes": indexes}
+    except Exception as e:
+        raise HTTPException(500, detail=str(e))
+    finally:
+        conn.close()
