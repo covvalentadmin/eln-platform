@@ -47,9 +47,9 @@ enforce_pilot_allowlist: true
 #   LABSCALE_FIRE_ONCE_LIVE: Lab Scale v2 fire-once flags are live; drops the Lab Scale safety rule
 #   CHECKLIST_EDITS_LIVE:    the Checklist edit workflow sends no emails on evidence_url / ticked edits
 #   SOURCING_WRITES_LIVE:    the Sourcing Readiness edit workflow is safe for sr_lines_pass / sr_ready_*
-#   PD_REVIEW_WRITES_LIVE:   V6: status writes the ELN review-log counts (open_revie / closed_rev) to Process
-#                            Design; also needs Process Design in V2_LIVE_APPS. The safety rule (PD_REFIRE)
-#                            always applies
+#   PD_REVIEW_WRITES_LIVE:   status writes the ELN review-log counts and the ELN norms result (V6: open_revie /
+#                            closed_rev; V7: eln_norms_ / eln_norms__1) to Process Design; also needs Process
+#                            Design in V2_LIVE_APPS. The safety rule (PD_REFIRE) always applies
 LABSCALE_FIRE_ONCE_LIVE: false
 CHECKLIST_EDITS_LIVE: false
 SOURCING_WRITES_LIVE: false

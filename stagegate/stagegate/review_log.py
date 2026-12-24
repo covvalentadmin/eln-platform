@@ -164,8 +164,10 @@ def reset(log: Optional[ReviewLog] = None) -> ReviewRun:
 
 
 def run_review_summary(project: Optional[str] = None, codes_file: Optional[str] = None, out=None,
-                       log: Optional[ReviewLog] = None) -> int:
-    """B6: `review-summary --profile crams (--project X | --codes FILE)`: ELN only, never a Clappia call."""
+                       log: Optional[ReviewLog] = None, checks=None) -> int:
+    """B6: `review-summary --profile crams (--project X | --codes FILE)`: ELN only, never a Clappia call.
+    V7: two more lines per project, the B8 ELN checks (dev check, norms check). checks: an eln_checks.ElnChecks."""
+    from stagegate import eln_checks
     import sys
     from stagegate.profiles import load_allowlist
     out = out or sys.stdout
@@ -193,6 +195,11 @@ def run_review_summary(project: Optional[str] = None, codes_file: Optional[str] 
     except ReviewUnreachable as ex:
         print(f"review-summary: {ex}", file=out)
         return 1
+    try:
+        chk = (checks or eln_checks.ElnChecks(eln.base_url())).summary(codes)
+    except eln_checks.ChecksUnavailable as ex:
+        chk = {}
+        print(f"warning: {ex}", file=out)
     print(f"{'project':9} {'PDR open':>8} {'PDR closed':>10} {'demo open':>9} {'demo closed':>11} "
           f"{'R&D change open':>15}", file=out)
     old = False
@@ -203,6 +210,9 @@ def run_review_summary(project: Optional[str] = None, codes_file: Optional[str] 
         demo = (f"{n.open_demo:>9} {n.closed_demo:>11}" if n.per_source else f"{'-':>9} {'-':>11}")
         tail = ("" if c in allowed else "  (not allow-listed)") + ("" if n.any else "  no entries")
         print(f"{c:9} {pdr} {demo} {n.rd_change_open:>15}{tail}", file=out)
+        k = chk.get(c)
+        print(f"  {k.dev.text() if k else 'dev check: -'}", file=out)
+        print(f"  {k.norms.text() if k else 'norms: -'}", file=out)
     if old:
         print(f"note: {OLD_API_TEXT} (open/closed totals only)", file=out)
     return 0

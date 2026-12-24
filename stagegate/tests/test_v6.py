@@ -49,6 +49,8 @@ def eln_log(monkeypatch, rows=None, entries=None, fail=None, old=False, calls=No
             return {"projects": out}
         if "/api/review/" in parts.path:
             return {"entries": entries.get(urllib.parse.unquote(parts.path.rsplit("/", 1)[-1]), [])}
+        if parts.path.endswith(("/api/sg/dev-check/summary", "/api/sg/norms/summary")):   # V7: no ELN checks
+            return {"projects": [{"project_code": c} for c in urllib.parse.parse_qs(parts.query)["codes"][0].split(",")]}
         return []
     monkeypatch.setattr(eln, "http_get_json", get)
 
@@ -70,12 +72,13 @@ def test_pd_field_map_v6():
     assert PD_FIELDS["norms_result"] == "eln_norms_" and PD_FIELDS["norms_detail"] == "eln_norms__1"
     assert PD_FIELDS["review_open"] == "open_revie" and PD_FIELDS["review_closed"] == "closed_rev"
     assert {"eln_norms_", "eln_norms__1", "open_revie", "closed_rev"} <= V2_FIELDS["Process Design"]
-    assert PD_WRITES == {"open_revie", "closed_rev"}
+    assert PD_WRITES == {"open_revie", "closed_rev", "eln_norms_", "eln_norms__1"}   # V7: + the norms result
 
 
-def test_the_writer_allows_only_the_two_counts_on_process_design():
+def test_the_writer_allows_only_the_counts_and_the_norms_result_on_process_design():
     assert write_problems("engine", "edit", PROCESS_DESIGN, {"open_revie": "1", "closed_rev": "2"}) == []
-    for f in ("pdr_status", "eln_norms_", "send_final", "equipment_"):
+    assert write_problems("engine", "edit", PROCESS_DESIGN, {"eln_norms_": "Pass", "eln_norms__1": "x"}) == []  # V7
+    for f in ("pdr_status", "send_final", "equipment_"):
         assert write_problems("engine", "edit", PROCESS_DESIGN, {f: "x"})
     assert write_problems("baseline", "edit", PROCESS_DESIGN, {"open_revie": "1"})
     assert write_problems("engine", "create", PROCESS_DESIGN, {"open_revie": "1"})
@@ -265,7 +268,8 @@ def test_status_all_makes_one_summary_call(world, monkeypatch):
     eln_log(monkeypatch, calls=calls)
     fake = world(*[__import__("test_baseline_v4").project(c, "Pilot Batch") for c in ("P1", "P2", "P3")])
     status_all(fake, dry_run=True)
-    assert [u for u in calls if "/api/review/summary" in u] == calls and len(calls) == 1
+    # one review summary; V7 adds the two ELN check summaries (also one call each for every project)
+    assert len([u for u in calls if "/api/review/summary" in u]) == 1 and len(calls) == 3
 
 
 # ---------------------------------------------------------------- B4. Process Design counts
@@ -337,7 +341,7 @@ def test_pd_no_entries_no_zero_write(world, monkeypatch):
     switches(monkeypatch, V2_LIVE_APPS=["Process Design"], PD_REVIEW_WRITES_LIVE=True)
     fake = pd_world(world, monkeypatch, rows={})
     code, out = status(fake, "P1")
-    assert code == EXIT_OK and fake.edits(PROCESS_DESIGN) == [] and "no review-log entries; not written" in out
+    assert code == EXIT_OK and fake.edits(PROCESS_DESIGN) == [] and "no review-log entries; review counts not written" in out
 
 
 def test_pd_no_entries_but_a_stored_value_is_set_back_to_zero(world, monkeypatch):
@@ -355,7 +359,7 @@ def test_pd_not_written_when_the_review_log_is_unreachable(world, monkeypatch):
     fake = pd_world(world, monkeypatch)
     eln_log(monkeypatch, fail=urllib.error.URLError("down"))
     code, out = status(fake, "P1")
-    assert code == EXIT_OK and fake.edits(PROCESS_DESIGN) == [] and f"{UNREACHABLE_TEXT}; not written" in out
+    assert code == EXIT_OK and fake.edits(PROCESS_DESIGN) == [] and f"{UNREACHABLE_TEXT}; review counts not written" in out
 
 
 def test_shipped_settings_keep_the_pd_switch_off():
@@ -432,7 +436,7 @@ def test_review_summary_makes_zero_clappia_calls(monkeypatch, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert code == 0
     assert lines[1].split() == ["O459E7", "0", "2", "0", "3", "0", "(not", "allow-listed)"]
-    assert lines[-2:] == [ELN_LINE + "1", CLAPPIA_ZERO]
+    assert lines[-2:] == [ELN_LINE + "3", CLAPPIA_ZERO]   # V7: + the two ELN check summaries
 
 
 def test_review_summary_codes_file(monkeypatch, capsys, tmp_path, allowlist):
@@ -472,10 +476,10 @@ def test_eln_calls_are_counted_apart_and_printed_before_the_clappia_line(monkeyp
     eln_log(monkeypatch)
     cli.main(["review-summary", "--profile", "crams", "--project", "O459E7"])
     lines = capsys.readouterr().out.splitlines()
-    assert lines[-2] == ELN_LINE + "1" and lines[-1].startswith("Clappia API calls this run: ")
+    assert lines[-2] == ELN_LINE + "3" and lines[-1].startswith("Clappia API calls this run: ")   # V7: + 2
 
 
-def test_status_counts_one_eln_call_for_one_project(world, monkeypatch):
+def test_status_counts_the_eln_calls_for_one_project(world, monkeypatch):
     eln.reset_eln_count()
     status(g3(world), "P1")
-    assert eln.eln_count() == 1
+    assert eln.eln_count() == 3   # the review summary; V7: + the dev-check and norms summaries
