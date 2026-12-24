@@ -133,7 +133,7 @@ def test_checkpoint_label_sent_and_no_other_new_payload_keys():
 # ---------------------------------------------------------------- not injected (active_core_gates)
 def test_only_g1_core_is_active():
     assert LIB.settings["active_core_gates"] == ["G1"]
-    assert sorted(LIB.cores) == ["G1", "G2"]
+    assert sorted(LIB.cores) == ["G1", "G2", "G3"]   # V5: G3 loaded and validated, created by crams only
     assert len(LIB.core) == 13 and {c["gate"] for c in LIB.core} == {"G1"}
 
 

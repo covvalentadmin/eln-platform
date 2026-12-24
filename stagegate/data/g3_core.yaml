@@ -1,0 +1,88 @@
+# G3 core checklist — Stage 2 (pilot), ticket V5 / Workflow Manual §14 (B9b). Schema: see g1_core.yaml.
+# Created per project by `open-gate --gate G3` (and by `baseline` for projects whose category is Pilot Batch).
+# checkpoint pre_pilot = "Before pilot start": checkpoint_status at G3 says whether the pilot may start
+# (Yes only when P-1, P-6, P-7 and P-8 are closed). Auto-evidence sources: crams.g3_evidence (ticket #7).
+version: 1
+gate: G3
+items:
+  - id: P-1
+    item: "PHA stage-2 (Level 2) done and approved before the pilot starts; owner = Process Design engineer if no SPR, Safety engineer if SPR exists"
+    criterion: "PHA Level 2 file link"
+    class: Critical
+    hard_stop: true
+    owner_role: Process engineer
+    approver_role: R&D lead          # until the safety approver is named
+    checkpoint: pre_pilot
+  - id: P-2
+    item: "Optimised process, CPPs, impurity fate, stability, safety (DSC / RC), mass balance, effluent and solvent recovery data uploaded"
+    criterion: "Process Design §3 uploads"
+    class: Standard
+    hard_stop: false
+    owner_role: R&D lead
+    checkpoint: gate
+  - id: P-3
+    item: "Final RM norms verified against actual consumption (tolerance ±10% default)"
+    criterion: "Process Design: Final RM norms to Supply"
+    class: Standard
+    hard_stop: false
+    owner_role: R&D lead
+    checkpoint: gate
+  - id: P-4
+    item: "PDR approved by PD and QA with every review query closed"
+    criterion: "Process Design PDR approval; open review entries = 0"
+    class: Critical
+    hard_stop: false
+    owner_role: R&D lead
+    approver_role: Process engineer
+    checkpoint: gate
+  - id: P-5
+    item: "Demo batch complete: every step closed in the review log"
+    criterion: "Process Design: open review entries = 0"
+    class: Standard
+    hard_stop: false
+    owner_role: Process engineer
+    checkpoint: gate
+  - id: P-6
+    item: "PFD circulated and acknowledged by engineering (EM)"
+    criterion: "Process Design: EM acknowledgement"
+    class: Standard
+    hard_stop: false
+    owner_role: Process engineer
+    checkpoint: pre_pilot
+  - id: P-7
+    item: "Pilot budget at actual price uploaded and signed by the PM"
+    criterion: "Project Tracker: pilot budget file + PM signature"
+    class: Standard
+    hard_stop: false
+    owner_role: Project Lead
+    checkpoint: pre_pilot
+  - id: P-8
+    item: "All pilot RM lines received with CoA = Pass"
+    criterion: "Sourcing Readiness: pilot lines, none Pending / Fail"
+    class: Standard
+    hard_stop: false
+    owner_role: Procurement
+    checkpoint: pre_pilot
+  - id: P-9
+    item: "Reproducibility: 3 pilot batches within spec; yield, recovery and RMC confirmed at scale"
+    criterion: "4. Pilot batch rows"
+    class: Critical
+    hard_stop: false
+    owner_role: Pilot coordination
+    approver_role: Sponsor
+    checkpoint: gate
+  - id: P-10
+    item: "Scale-up readiness assessment written"
+    criterion: "Assessment document"
+    class: Standard
+    hard_stop: false
+    owner_role: Process engineer
+    checkpoint: gate
+  - id: GATE-2
+    item: "Process tech-transfer report signed by PD, R&D and EM (TT-1); Sponsor approves commercial"
+    criterion: "Process Design closing-report signatures"
+    class: Critical
+    hard_stop: false
+    owner_role: Process engineer
+    approver_role: Sponsor
+    checkpoint: gate

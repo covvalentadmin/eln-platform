@@ -31,6 +31,7 @@ signer_fallbacks:
   Costing: rd_lead_email
   Procurement: procurement_email
   Sponsor: founder_approver_email
+  Pilot coordination: process_lead_email
 names:
   devendar.vanga@covvalent.com: Devendar Vanga
   atul.nipate@covvalent.com: Atul Nipate

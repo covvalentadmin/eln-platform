@@ -16,12 +16,15 @@ long buys nothing; the page count is then the app's size / PAGE_SIZE).
 from __future__ import annotations
 
 from stagegate.clappia import fv, norm_value
-from stagegate.profiles import (CHECKLIST, LAB_SCALE, LS_KEY, PQ_KEY, PROJECT_QUERY, PROJECT_TRACKER, PT_KEY,
-                                PT_KEY_FALLBACK)
+from stagegate.profiles import (CHECKLIST, LAB_SCALE, LS_KEY, PD_KEY, PILOT, PILOT_KEY, PQ_KEY, PROCESS_DESIGN,
+                                PROJECT_QUERY, PROJECT_TRACKER, PT_KEY, PT_KEY_FALLBACK, RD_KEY, RD_UPDATE, SOURCING,
+                                SR_KEY)
 
 # The fields each app is read by, as the per-project reads use them (Project Tracker: code_proj, else project_co).
+# V5: the four new apps' OR filters are not yet checked live (the client re-checks every filter on its side).
 KEYS = {PROJECT_TRACKER: (PT_KEY, PT_KEY_FALLBACK), CHECKLIST: ("project_code",), LAB_SCALE: (LS_KEY,),
-        PROJECT_QUERY: (PQ_KEY,)}
+        PROJECT_QUERY: (PQ_KEY,), SOURCING: (SR_KEY,), RD_UPDATE: (RD_KEY,), PROCESS_DESIGN: (PD_KEY,),
+        PILOT: (PILOT_KEY,)}
 OR_MAX = 100   # conditions in one OR filter; beyond that, read the app unfiltered
 
 

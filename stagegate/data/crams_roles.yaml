@@ -43,6 +43,7 @@ signer_fallbacks:
   Costing: rd_lead_email
   Procurement: procurement_email
   Sponsor: founder_approver_email
+  Pilot coordination: process_lead_email   # V5 (G3 P-9) until the team names a pilot coordinator
 names:
   devendar.vanga@covvalent.com: Devendar Vanga
   sanchit.lashkari@covvalent.com: Sanchit Lashkari

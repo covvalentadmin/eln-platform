@@ -32,10 +32,11 @@ CORE_REQUIRED = ("id", "item", "criterion", "owner_role")
 CORE_OPTIONAL = {"evidence": None, "class": "Standard", "hard_stop": False,
                  "approver_role": None, "checkpoint": "gate"}
 CORE_CLASSES = ("Standard", "Critical", "Note")
-CHECKPOINTS = ("pre_experiment", "pre_coa", "gate")
+CHECKPOINTS = ("pre_experiment", "pre_coa", "gate", "pre_pilot")
 # Clappia Checklist app dropdown "Must close before" (internal name: checkpoint), V2-15.
+# V5: "Before pilot start" (G3: P-1, P-6, P-7, P-8) is added to the dropdown in Clappia before the first live G3 run.
 CHECKPOINT_LABELS = {"pre_experiment": "Before first experiment", "pre_coa": "Before sample CoA",
-                     "gate": "Before gate decision"}
+                     "gate": "Before gate decision", "pre_pilot": "Before pilot start"}
 RECEIVING_POC = "Receiving POC"  # Note-only approver_role: routes like flag-rule Notes
 
 
@@ -241,10 +242,11 @@ class Item:
     approver_roles: list = field(default_factory=list)  # core-template approver; flag rules use the rule's
     owner_fallback: bool = False  # owner_email is a fallback; role_fallback stays the approver's flag
                                   # (for Standard core items it still marks the "Owner: <role>" label)
+    key_extra: str = ""           # V5: appended to the idempotency key (C0-0b: one Note per new chemist email)
 
     @property
     def idempotency_key(self) -> str:
-        return f"{self.project_code}|{self.gate}|{self.item_id}"
+        return f"{self.project_code}|{self.gate}|{self.item_id}" + (f"|{self.key_extra}" if self.key_extra else "")
 
     def to_clappia(self) -> dict:
         """Field names match SG-TEST · Gate Items (SGT584136)."""

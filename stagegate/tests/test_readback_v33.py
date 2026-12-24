@@ -86,9 +86,9 @@ COMMANDS = {
     "crams inject": (tc.world, crams.run_inject, (tc.PC,), tc.ENV, [16]),
     "crams open-gate": (g1_passed_world, crams.run_open_gate, (tc.PC, "G2"), tc.ENV, [19, 1]),
     "crams carry-forward": (lambda: g1_passed_world("G2 Sample"), crams.run_carry_forward, (tc.PC, "G2"), tc.ENV, [2]),
-    # V4.1 workflow guard: seed-fx creates no Lab Scale record, status writes only Project Tracker
+    # V4.1 workflow guard: seed-fx creates no Lab Scale record; V5: status writes Project Tracker and Lab Scale
     "crams seed-fx": (seed_fx_world, crams.run_seed_fx, (str(tc.FX6),), tc.ENV, [1]),
-    "crams status": (crams_status_world, crams.run_status, (tc.PC,), tc.ENV, [1]),
+    "crams status": (crams_status_world, crams.run_status, (tc.PC,), tc.ENV, [2]),
     "test inject": (ti.FakeClappia, run_inject, (str(ti.FX / "FX-1.json"),), ti.ENV, [18]),
     "test open-gate": (sg_open_gate_world, run_open_gate, ("FX-1", "G2"), ti.ENV, [18, 1]),
     "test status": (sg_status_world, run_status, (None, "FX-1"), ti.ENV, [2]),

@@ -77,14 +77,14 @@ def main(argv=None) -> int:
     st.add_argument("--project", help="Project code, e.g. FX-1 (instead of a fixture)")
     st.add_argument("--dry-run", action="store_true", help="Simulate from the fixture; make no API calls at all")
     st.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
-    st.add_argument("--gate", help="With --project: evaluate G1 or G2 (default: the project's current_stage; "
-                    "empty means G1). A fixture is always G1")
+    st.add_argument("--gate", help="With --project: evaluate G1 or G2 (crams: also G3) (default: the project's "
+                    "current gate; empty means G1). A fixture is always G1")
     st.add_argument("--all", action="store_true", help="crams: every project on data/sg_allowlist.txt, each app "
                     "read once for all of them (instead of --project)")
     og = sub.add_parser("open-gate", help="Open G2 for a project that has passed G1: create the G2 core items "
                         "and Gate Decision from the live Projects record (idempotent)")
     og.add_argument("--project", required=True, help="Project code, e.g. FX-1")
-    og.add_argument("--gate", required=True, help="Gate to open; only G2 is supported")
+    og.add_argument("--gate", required=True, help="Gate to open: G2 (crams: also G3)")
     og.add_argument("--dry-run", action="store_true",
                     help="READS Clappia (needs the live Projects record) but writes nothing; prints the plan")
     og.add_argument("--allow-live", action="store_true", help="Allow project codes that don't start with FX-")
@@ -107,7 +107,14 @@ def main(argv=None) -> int:
     mode.add_argument("--live", action="store_true", help="Write to Clappia")
     bl.add_argument("--codes", metavar="FILE", help="Only these project codes, one per line (default: all of "
                     "data/sg_allowlist.txt; codes not in it are skipped)")
-    for sp in (ij, st, og, sf, cf, bl):
+    bf = sub.add_parser("backfill-flags", help="crams (V5 go-live): write the fire-once flags of existing records "
+                        "(dry run unless --live)")
+    bf.add_argument("--app", required=True, choices=("rd", "labscale", "pq", "pilot"),
+                    help="rd = 2. R&D Update, labscale = 3. Lab Scale, pq = 1. Project Query, pilot = 4. Pilot")
+    bf.add_argument("--max-calls", type=int, default=300, metavar="N",
+                    help="--live is refused when the estimated API calls exceed N (default 300)")
+    bf.add_argument("--live", action="store_true", help="Write to Clappia (only after the app's v2 is live)")
+    for sp in (ij, st, og, sf, cf, bl, bf):
         sp.add_argument("--profile", choices=PROFILES, default=DEFAULT_PROFILE,
                         help="App set: test = SG-TEST apps (default), crams = live CRAMS apps")
     a = p.parse_args(argv)
@@ -118,6 +125,8 @@ def main(argv=None) -> int:
         cf.error("carry-forward is for the crams profile only: pass --profile crams")
     if a.cmd == "baseline" and not crams:
         bl.error("baseline is for the crams profile only: pass --profile crams")
+    if a.cmd == "backfill-flags" and not crams:
+        bf.error("backfill-flags is for the crams profile only: pass --profile crams")
     if a.cmd == "status" and a.all and (not crams or a.fixture or a.project or a.gate):
         st.error("--all is for the crams profile only, without a fixture, --project or --gate")
     if a.cmd in ("inject", "status") and crams and not getattr(a, "all", False) and (a.fixture or not a.project):
@@ -142,6 +151,9 @@ def dispatch(a, crams: bool) -> int:
             if a.cmd == "baseline":
                 from stagegate.baseline import run_baseline
                 return run_baseline(live=a.live, codes_file=a.codes)
+            if a.cmd == "backfill-flags":
+                from stagegate.backfill import run_backfill
+                return run_backfill(a.app, live=a.live, max_calls=a.max_calls)
             if a.cmd == "inject":
                 return cr.run_inject(a.project, dry_run=a.dry_run, allow_live=a.allow_live)
             if a.cmd == "status" and a.all:

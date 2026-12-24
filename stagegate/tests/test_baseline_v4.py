@@ -64,8 +64,8 @@ def gates(fake):
     ("Lab Sample", "G2 Sample", "Lab Sample", G1_TEXT, "G2", 17),
     ("Sample", "G2 Sample", "Lab Sample", G1_TEXT, "G2", 17),
     ("  lab SAMPLE ", "G2 Sample", "Lab Sample", G1_TEXT, "G2", 17),
-    ("Pilot Batch", "G3 Pilot", "Pilot Batch", G2_TEXT, None, 0),
-    ("Campaign", "G3 Pilot", "Campaign", G2_TEXT, None, 0),
+    ("Pilot Batch", "G3 Pilot", "Pilot Batch", G2_TEXT, "G3", 11),   # V5: G3 template
+    ("Campaign", "G3 Pilot", "Campaign", G2_TEXT, None, 0),          # G3 already passed: no items
 ])
 def test_category_sets_gate_stage_baselined_and_checklist(world, category, gate, cleared, blockers, item_gate, count):
     fake = world(project("P1", category))
@@ -157,11 +157,11 @@ V41_G2 = ["O031C00", "H000E02", "P124E2", "P023E2", "H231E0", "O110E0", "P426D5"
 V41_G3 = ["H002E00", "H003E2", "O424E00", "H001E09", "H000E03"]
 
 
-def test_shipped_allowlist_has_the_17_codes(monkeypatch):
-    """V4.1 scope (22 Dec 2026): 12 G2 + 5 G3 Ongoing projects, nothing else."""
+def test_shipped_allowlist_has_the_17_codes_and_the_test_project(monkeypatch):
+    """V4.1 scope (22 Dec 2026): 12 G2 + 5 G3 Ongoing projects; V5: + test project O459E7 (23 Dec)."""
     monkeypatch.setattr(profiles, "ALLOWLIST_PATH", REAL_ALLOWLIST)
     codes = load_allowlist()
-    assert codes == V41_G2 + V41_G3 and len(set(codes)) == 17
+    assert codes == V41_G2 + V41_G3 + ["O459E7"] and len(set(codes)) == 18
 
 
 def test_seed_fx_is_not_opened_up_by_the_allowlist(world):
@@ -412,18 +412,20 @@ def test_baseline_rerun_keeps_a_current_gate_that_status_found_ready(world):
 
 
 def test_inject_and_open_gate_refuse_baselined_gates(world):
-    fake = world(project("P1", "Lab Sample"), project("P2", "Pilot Batch"))
+    fake = world(project("P1", "Lab Sample"), project("P2", "Pilot Batch"), project("P3", "Campaign"))
     run(fake)
-    enabled(fake, "P1")
-    enabled(fake, "P2")
+    for pc in ("P1", "P2", "P3"):
+        enabled(fake, pc)
     n = len(fake.writes())
     for fn, args, gate in ((crams.run_inject, ("P1",), "G1"), (crams.run_inject, ("P2",), "G1"),
                            (crams.run_open_gate, ("P2", "G2"), "G2")):
         code, out = tc.call(fn, fake, *args)
         assert code == EXIT_REFUSED and f"{gate} is baselined" in out
-    code, out = tc.call(crams.run_status, fake, "P2")        # G3: no template before V5 (V4.1: info, exit 0)
-    assert code == EXIT_OK and "info         Project Tracker PT-P2  -- G3: baselined, no G3 items yet" in out
+    code, out = tc.call(crams.run_status, fake, "P3")        # Campaign: G3 passed, no G3 items (info, exit 0)
+    assert code == EXIT_OK and "info         Project Tracker PT-P3  -- G3: baselined, no G3 items yet" in out
     assert len(fake.writes()) == n
+    code, out = tc.call(crams.run_status, fake, "P2")        # V5: Pilot Batch got the G3 template; P-1 keeps it Red
+    assert code == EXIT_OK and "status P2 G3 (crams): Red" in out and "HARD STOP: P-1" in out
 
 
 @pytest.mark.parametrize("text,expected", [
