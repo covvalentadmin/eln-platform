@@ -21,12 +21,14 @@ from stagegate.profiles import (EM_NOT_CAPTURED, GATE2_FIELDS, NORMS_FAIL, NORMS
                                 PT_PILOT_BUDGET, PT_SAMPLE_BUDGET, RD_NORMS_DATE, RD_NORMS_STATUS, RD_UPDATE, SOURCING,
                                 SR_COA, SR_COA_PASS, SR_QC, SR_STAGE, SR_STAGES, SR_SUMMARY, record_url, value)
 from stagegate.review_log import DASHBOARD_URL, OLD_API_TEXT, UNREACHABLE_TEXT, Counts
+from stagegate.eln_checks import Checks, day
 
 NOT_BUILT = "source not built yet"            # no field ID / source exists yet
 NOT_AVAILABLE = "not available yet"           # V6: the field exists in the app's v2, which is not live yet
 APPROVED_NORMS = "Approved"
 NORMS_NOT_RUN = "ELN norms check not run yet (B8)"
 NO_DEMO = "no demo-batch entries in the ELN review log"
+NO_FINAL_NORMS = "No final norms check in ELN"
 
 
 @dataclasses.dataclass
@@ -169,10 +171,13 @@ def review_problem(review) -> str:
     return "" if review.per_source else OLD_API_TEXT
 
 
-def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None, review: Optional[Counts] = None) -> dict:
+def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None, review: Optional[Counts] = None,
+                checks: Optional[Checks] = None) -> dict:
     """item_id -> Closure for the G3 items with a source. P-1 and P-10 have none (manual: not in the result).
     V6: review = the project's ELN review-log counts (review_log.Counts; None = unreachable): P-4 adds the PDR
-    queries and is ready only with none open; P-5 is decided by the demo-batch entries."""
+    queries and is ready only with none open; P-5 is decided by the demo-batch entries.
+    V7: checks = the project's ELN checks (eln_checks.Checks; None = unreachable): P-3 is read from the ELN norms
+    check; unreachable: the Process Design field rule as before."""
     res = {}
     rec, prob = one(pd, "Process Design")
     pd_url = _url(PROCESS_DESIGN, rec)
@@ -204,8 +209,18 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None, review: Opt
             detail = first_chars(_txt(rec, _pd("norms_detail")), 200)
             return "ELN norms check Fail" + (f": {detail}" if detail else "")
         return NORMS_NOT_RUN if not r else f"ELN norms check {r!r}"
-    pd_rule("P-3", ("norms_result", "norms_detail"), lambda: _txt(rec, _pd("norms_result")) == NORMS_PASS,
-            norms_text)
+    if checks is None:   # ELN checks unreachable (or the ELN API predates B8): the Process Design field (V6)
+        pd_rule("P-3", ("norms_result", "norms_detail"), lambda: _txt(rec, _pd("norms_result")) == NORMS_PASS,
+                norms_text)
+    elif checks.norms.result == NORMS_PASS:   # V7: from ELN, whether or not Process Design v2 is live
+        n = checks.norms
+        res["P-3"] = Closure(True, f"ELN norms check Pass (check {n.check_id}, finalised {day(n.finalised_at)})"
+                                   + (f": {n.detail}" if n.detail else ""), url=DASHBOARD_URL)
+    elif checks.norms.result == NORMS_FAIL:
+        detail = first_chars(checks.norms.detail, 200)
+        res["P-3"] = Closure(False, "ELN norms check Fail" + (f": {detail}" if detail else ""), url=DASHBOARD_URL)
+    else:
+        res["P-3"] = Closure(False, NO_FINAL_NORMS, url=DASHBOARD_URL)
     # P-5 (V6): the demo-batch entries of the ELN review log (works before Process Design v2 is live); the
     # pdr_review_rounds / pdr_open_comments text follows when the record carries those fields
     pd_text = ""

@@ -39,7 +39,7 @@ from typing import Callable, Optional
 
 import yaml
 
-from stagegate import evidence, fields, review_log
+from stagegate import eln_checks, evidence, fields, review_log
 from stagegate.bulk import Snapshot
 from stagegate.clappia import DEFAULT_DOTENV, ClappiaClient, ClappiaError, Config
 from stagegate.engine import CHECKPOINT_LABELS, DATA_DIR, Item, build_checklist, build_core_items, load_library
@@ -487,6 +487,7 @@ def run_status(project: str, gate: Optional[str] = None, dry_run: bool = False, 
     lib = _library()   # settings errors before the first call
     fields.reset_not_available(lib.settings.get(V2_SWITCH))
     review_log.reset()
+    eln_checks.reset()
     client = client_factory(cfg)
     return status_project(client, client, pc, gate, dry_run, now, sleep, out, lib=lib)
 
@@ -559,7 +560,8 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
     # V5: sources that close or evidence items (G1-09 at G1, the G3 items at G3); Standard items closed by their
     # source count as Done from here on, whatever the Checklist record says yet
     review = review_log.RUN.counts(pc, out)    # V6: ELN review-log counts (None: unreachable); ELN, not Clappia
-    closures = auto_closures(st, gate, out, review)
+    checks = eln_checks.RUN.checks(pc, out)    # V7: B8 dev check + norms check (None: unreachable); ELN, not Clappia
+    closures = auto_closures(st, gate, out, review, checks)
     st.records = apply_closures(st.records, closures)
     note = planned_chemist_note(st, current, lib) if gate == current else None
     rv_notes = planned_review_notes(st, current, review, out) if gate == current else []   # V6 (B5)
@@ -597,6 +599,7 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
     print(f"  stage cleared up to: {cleared}" + ("" if cleared == st.cleared() else f" (was {st.cleared()})"), file=out)
     print(f"  checkpoint: {checkpoint}", file=out)
     print(f"  review log: {review.line() if review is not None else 'unreachable'}", file=out)   # V6 (B7)
+    print(f"  eln checks: {eln_checks.line(checks)}", file=out)                                    # V7
     for item_id, c in closures.items():
         print(f"  evidence {item_id}: " + ("closed by source; " if c.closed else "manual; " if c.manual else "open; ")
               + (c.evidence or "-") + (f"; link {c.url}" if c.url else ""), file=out)
@@ -683,17 +686,22 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
                      "checkpoint_status": checkpoint,
                      **{READY_FIELD[g]: v for g, v in ready.items()},
                      PT_CLEARED: cleared}
-        pt_wanted.update(fields.RUN.drop("Project Tracker", st.pt, v5_pt_fields(st, current, baselined, chemist_to), out))
+        dev_notes = []
+        v5 = fields.RUN.drop("Project Tracker", st.pt,
+                             v5_pt_fields(st, current, baselined, chemist_to, checks=checks, notes=dev_notes), out)
+        pt_wanted.update(v5)
+        if DEV_TYPE in v5:   # V7: the ELN confirmed type overrides a different Project Query dev_fam
+            rows.extend(("info", f"Project Tracker {st.pt.get('submissionId', '')}", n) for n in dev_notes)
         pt_ok = write(PROJECT_TRACKER, st.pt, to_payload(pt_wanted, sel_pt), "Project Tracker",
                       stamp="last_engine_run")
         # 4. Lab Scale (V5 ticket #1) and Sourcing Readiness (addendum A); Project Query is never written
-        # 5. Process Design (V6 B4, G3 only: the app is read there): the review-log counts
+        # 5. Process Design (V6 B4, G3 only: the app is read there): the review-log counts and (V7) the norms result
         later = ("Lab Scale", "Sourcing Readiness") + (("Process Design",) if current == "G3" else ())
         if pt_ok:
             write_lab(st, checkpoint, baselined, settings, write, rows, out)
             write_sourcing(st, write, rows, out)
             if current == "G3":
-                write_process_design(st, review, write, rows)
+                write_process_design(st, review, write, rows, checks)
         else:
             for target in later:
                 rows.append(("skipped", target, f"Project Tracker not written; {target} left as it is"))
@@ -708,13 +716,13 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
 
 
 # ---------------------------------------------------------------- V5 status helpers
-def auto_closures(st: State, gate: str, out, review=None) -> dict:
+def auto_closures(st: State, gate: str, out, review=None, checks=None) -> dict:
     """item_id -> evidence.Closure for the items of `gate` that have a source (ticket #2 G1-09, #7 G3)."""
     if gate == "G1":
         return {"G1-09": evidence.g1_09(st.pt, st.rd, out)} if any(
             r.get("base_item_id", r.get("item_id")) == "G1-09" and r.get("gate") == "G1" for r in st.records) else {}
     if gate == "G3":
-        return evidence.g3_evidence(st.pt, st.pd, st.sr, st.pilot, out, review=review)
+        return evidence.g3_evidence(st.pt, st.pd, st.sr, st.pilot, out, review=review, checks=checks)
     return {}
 
 
@@ -770,16 +778,26 @@ def checklist_edits(st: State, gate: str, closures: dict) -> list:
     return out
 
 
-def v5_pt_fields(st: State, current: str, baselined: list, chemist_to: str = "") -> dict:
-    """Project Tracker fields status adds in V5 (addendum A): dev_type (from Project Query dev_fam; "Not sure" or
-    empty: left as it is), sg_g3_ready at G3, sg_chemist_baseline: filled while empty, and set to the new chemist
-    (chemist_to) once the C0-0b Note for the change exists (V5.1, ticket item 4)."""
+def v5_pt_fields(st: State, current: str, baselined: list, chemist_to: str = "", checks=None,
+                 notes: Optional[list] = None) -> dict:
+    """Project Tracker fields status adds in V5 (addendum A): dev_type, sg_g3_ready at G3, sg_chemist_baseline:
+    filled while empty, and set to the new chemist (chemist_to) once the C0-0b Note for the change exists (V5.1).
+    dev_type (V7): the ELN confirmed development check type when set (checks: eln_checks.Checks, None =
+    unreachable), else Project Query dev_fam ("Not sure" or empty: left as it is). When both are set and differ,
+    the ELN value is written and a note is added to `notes`."""
     want = {}
+    fam = ""
     q = st.query[0] if len(st.query) == 1 else None
     if q is not None and available("Project Query", q, PQ_DEV_FAM):
         fam = value(q["submissionFieldValues"].get(PQ_DEV_FAM)).strip()
-        if fam in DEV_TYPES:
-            want[DEV_TYPE] = fam
+    dev = checks.dev if checks is not None else None
+    if dev is not None and dev.confirmed_type in DEV_TYPES:
+        want[DEV_TYPE] = dev.confirmed_type
+        if fam in DEV_TYPES and fam != dev.confirmed_type and notes is not None:
+            notes.append(f"{DEV_TYPE}: ELN check confirmed {dev.confirmed_type} ({dev.confirmed_by or '?'}, "
+                         f"{eln_checks.day(dev.confirmed_at)}); Project Query {PQ_DEV_FAM} says {fam}")
+    elif fam in DEV_TYPES:
+        want[DEV_TYPE] = fam
     if current == "G3":
         crit = [r for r in st.records if r.get("gate") == "G3" and r.get("item_class") == "Critical"
                 and r.get("superseded") != "Yes"]
@@ -869,11 +887,14 @@ def pd_refire(rec: dict) -> str:
     return "; ".join(f"{f} = {v.get(f)!r}" for f, want in PD_REFIRE if v.get(f, "").strip() == want)
 
 
-def write_process_design(st: State, review, write, rows) -> None:
-    """V6 (B4): Process Design open_revie / closed_rev = the ELN review-log open / closed counts (PDR + demo batch),
-    one record per project, only what changed. Never a record its workflow would re-run on (PD_REFIRE, always on);
-    no 0/0 write for a project without entries unless the record already holds a value. Written only when Process
-    Design is in V2_LIVE_APPS and PD_REVIEW_WRITES_LIVE is on; otherwise listed as "would update"."""
+def write_process_design(st: State, review, write, rows, checks=None) -> None:
+    """Process Design, one record per project, one edit holding only what changed:
+    V6 (B4): open_revie / closed_rev = the ELN review-log open / closed counts (PDR + demo batch); no 0/0 write for
+    a project without entries unless the record already holds a value.
+    V7: eln_norms_ / eln_norms__1 = the latest Final ELN norms check (result, detail cut to 1,000 characters); no
+    Final check and a value stored: both cleared. ELN checks unreachable: the norms fields are left as they are.
+    Never a record its workflow would re-run on (PD_REFIRE, always on). Written only when Process Design is in
+    V2_LIVE_APPS and PD_REVIEW_WRITES_LIVE is on; otherwise listed as "would update"."""
     target = "Process Design"
     if not st.pd:
         rows.append(("info", target, f"no Process Design record with {PD_KEY} {st.pc}; not written"))
@@ -883,21 +904,34 @@ def write_process_design(st: State, review, write, rows) -> None:
         return
     rec = st.pd[0]
     sid = rec.get("submissionId", "")
-    if review is None:
-        rows.append(("info", f"{target} {sid}", f"{review_log.UNREACHABLE_TEXT}; not written"))
-        return
+    rtarget = f"{target} {sid}"
     why = pd_refire(rec)
     if why:
-        rows.append(("skipped", f"{target} {sid}", f"{PD_REFIRE_TEXT} ({why}); not written"))
+        rows.append(("skipped", rtarget, f"{PD_REFIRE_TEXT} ({why}); not written"))
         return
-    o_id, c_id = PD_FIELDS["review_open"], PD_FIELDS["review_closed"]
     v = rfv(rec)
-    if not review.any and not (v.get(o_id, "").strip() or v.get(c_id, "").strip()):
-        rows.append(("info", f"{target} {sid}", "no review-log entries; not written"))
+    wanted = {}
+    # the review part (V6)
+    o_id, c_id = PD_FIELDS["review_open"], PD_FIELDS["review_closed"]
+    if review is None:
+        rows.append(("info", rtarget, f"{review_log.UNREACHABLE_TEXT}; review counts not written"))
+    elif not review.any and not (v.get(o_id, "").strip() or v.get(c_id, "").strip()):
+        rows.append(("info", rtarget, "no review-log entries; review counts not written"))
+    else:
+        wanted.update({o_id: str(review.open), c_id: str(review.closed)})
+    # the norms part (V7)
+    r_id, d_id = PD_FIELDS["norms_result"], PD_FIELDS["norms_detail"]
+    if checks is None:
+        rows.append(("info", rtarget, f"{eln_checks.UNREACHABLE_TEXT}; norms not written"))
+    elif checks.norms.final:
+        wanted.update({r_id: checks.norms.result, d_id: str(checks.norms.detail or "")[:eln_checks.DETAIL_MAX]})
+    elif v.get(r_id, "").strip() or v.get(d_id, "").strip():
+        wanted.update({r_id: "", d_id: ""})
+        rows.append(("info", rtarget, "ELN norms check not final; cleared"))
+    if not wanted:
         return
     hold = "" if "Process Design" in fields.LIVE_V2 else "Process Design not in V2_LIVE_APPS"
-    write(PROCESS_DESIGN, rec, {o_id: str(review.open), c_id: str(review.closed)}, target, switch=PD_SWITCH,
-          hold=hold)
+    write(PROCESS_DESIGN, rec, wanted, target, switch=PD_SWITCH, hold=hold)
 
 
 def planned_review_notes(st: State, current: str, review, out) -> list:
@@ -991,6 +1025,7 @@ def run_status_all(dry_run: bool = False, env: Optional[dict] = None, dotenv_pat
         print(f"{cmd}: read failed, nothing written: {ex}", file=out)
         return EXIT_ERRORS
     review_log.reset().prefetch(codes, out)   # V6: one ELN summary call (per 100 codes) for every project
+    eln_checks.reset().prefetch(codes, out)   # V7: the two ELN check summaries (per 100 codes) for every project
     rb = ReadBack({app: (lambda app=app: snap.reload(app)) for app in WRITTEN_STATUS_APPS}, changed, sleep, out)
     result, reports = {}, {}
     for pc in codes:

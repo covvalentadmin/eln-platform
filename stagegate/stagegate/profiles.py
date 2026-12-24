@@ -140,8 +140,10 @@ PD_FIELDS = {
     "review_open": "open_revie", "review_closed": "closed_rev",                 # B4: ELN review-log counts
 }
 NORMS_PASS, NORMS_FAIL = "Pass", "Fail"
-# V6 (B4): the only Process Design fields any command writes (status, PD_REVIEW_WRITES_LIVE, Process Design v2 live)
-PD_WRITES = frozenset({PD_FIELDS["review_open"], PD_FIELDS["review_closed"]})
+# V6 (B4) / V7: the only Process Design fields any command writes (status, PD_REVIEW_WRITES_LIVE, Process Design
+# v2 live): the review-log counts and the ELN norms result
+PD_WRITES = frozenset({PD_FIELDS["review_open"], PD_FIELDS["review_closed"],
+                       PD_FIELDS["norms_result"], PD_FIELDS["norms_detail"]})   # V7: + the ELN norms result
 # V6 (B4) safety rule, always on (as LS_SEND_TO_SUPPLY): the Process Design edit workflow runs these branches on
 # every edit. A record holding any of them is never written. (field, value)
 PD_REFIRE = (("equipment_", "Yes"), ("send_final", "Yes"), ("send_mappi", "Yes"), ("send_mappi_1", "Yes"),

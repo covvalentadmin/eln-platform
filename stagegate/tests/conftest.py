@@ -76,9 +76,13 @@ def zero_review_row(code):
 
 
 def fake_eln_get(url, timeout):
-    """The default ELN for every test: no experiments, and (V6) a review log with no entries for any project."""
+    """The default ELN for every test: no experiments, (V6) a review log with no entries for any project, and (V7)
+    no confirmed development check and no Final norms check for any project."""
     import urllib.parse
     parts = urllib.parse.urlparse(url)
+    if parts.path.endswith(("/api/sg/dev-check/summary", "/api/sg/norms/summary")):
+        codes = urllib.parse.parse_qs(parts.query).get("codes", [""])[0].split(",")
+        return {"projects": [{"project_code": c} for c in codes if c]}
     if parts.path.endswith("/api/review/summary"):
         codes = urllib.parse.parse_qs(parts.query).get("codes", [""])[0].split(",")
         return {"projects": [zero_review_row(c) for c in codes if c]}
