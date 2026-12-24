@@ -1,31 +1,42 @@
-"""crams `backfill-flags` (V5, addendum D/E): fill the fire-once-per-round flags of EXISTING records at go-live.
+"""crams `backfill-flags` (V5, addendum D/E; V5.1): fill the fire-once-per-round flags of EXISTING records at go-live.
 
-    python -m stagegate backfill-flags --profile crams --app rd|labscale|pq|pilot [--max-calls 300] [--live]
+    python -m stagegate backfill-flags --profile crams --app rd|labscale|pq|pilot
+        [--all-records | --record <submissionId>] [--max-calls 300] [--branches-off] [--live]
 
 Each v2 workflow step fires once per "round": it writes a key into a flag field and fires again only when the key
 changes. Records that went round before v2 have no key, so every step would fire once more on their next save. The
 backfill writes the key the workflow would compute, so the v2 conditions stay quiet.
 
 Keys (the workflow's CONCATENATE):
-  file / signature  "v" + Clappia's file reference, e.g. vCOV908887-PRO965413-1798015097901-464mda8dn5hi00000000/x.txt.
-                    Two-file keys join the references ("v" + ref1 + ref2); an empty file adds "". A flag is skipped
-                    only when one part holds more than one file, or its value does not match the reference shape
-                    (a percent-encoded name counts as not matching: the workflow sees the raw name).
+  file / signature  "v" + the file item exactly as the API returns it (a file field reads as a list inside a list:
+                    the inner string), e.g. vCOV908887-PRO965413-1798015097901-464mda8dn5hi00000000/x.txt, confirmed
+                    on O459E7 (23 Dec). The item must match FILE_REF: any app code, timestamp segment optional
+                    ("old shape" without it: not confirmed until go-live, counted apart), any name. Two-file keys join
+                    both ("v" + ref1 + ref2); an empty file adds "". A flag is skipped when one part holds more than
+                    one file or a name with "%" (percent-encoded: the workflow sees the raw name).
   date              "v" + YYYY-MM-DD (E2; read in either date format, E1)
   Project Query     "Yes"
 A flag already holding its key is not written; one holding "v[object Object]" (E2, broken date keys) is overwritten;
-one holding any other value is left as it is.
+one holding any other value is left as it is. An R&D record with give_goahe = Yes and status "RMC Rejected" is skipped
+whole: by design (E3) its go-ahead fires again on ANY edit, whatever the key.
 
-Dry run unless --live: the app is read once (all its records), one row per record with the flags it would write, and
-the estimated calls. --live: refused when the estimate exceeds --max-calls (default 300); one edit per record with
-all its flags (GuardedWriter mode "backfill": the flag fields of addendum D/E only, never a trigger field), then one
-read-back of the app. Live writes only allow-listed projects (data/sg_allowlist.txt, the V4 rule); the dry run shows
-every record. A flag field (v2) is "not available yet" until the app is in settings.yaml V2_LIVE_APPS or the record
-carries it: the dry run shows it as written after go-live, a live run skips it. A source or trigger field missing
-from a record is empty (Clappia leaves out fields added after the record was last saved).
+Scope: the app is always read once (all its records); the dry run shows every record and the counts for both scopes.
+--live writes the allow-listed projects only (data/sg_allowlist.txt), every record with --all-records, or the one
+record named by --record (allow-listed or not). Refused when the estimate for the chosen scope exceeds --max-calls.
 
-Caution (addendum D): these edits trigger the live edit workflows. Run --live only AFTER the app's v2 is live, in the
-go-live window; Project Query edits still send "Project Update from BD" on every save (batch it last).
+Side effects: every edit also runs the app's existing edit branches on the record's current values (BRANCHES; shown
+per record and counted). --live is refused while a record in scope would run a branch marked `interlock` (approval
+requests, Supply task re-creation) unless --branches-off confirms those steps are switched off in the Clappia designer
+for the go-live window; --branches-off changes nothing else.
+
+One edit per record with all its flags (GuardedWriter mode "backfill": the flag fields of addendum D/E only, never a
+trigger field), then one read-back of the app. A flag field (v2) is "not available yet" until the app is in
+settings.yaml V2_LIVE_APPS or the record carries it: the dry run shows it as written after go-live, a live run skips
+it. A source or trigger field missing from a record is empty (Clappia leaves out fields added after the record was
+last saved).
+
+Caution (addendum D): run --live only AFTER the app's v2 is live, in the go-live window; Project Query edits still send
+"Project Update from BD" on every save (batch it last).
 """
 from __future__ import annotations
 
@@ -38,7 +49,7 @@ from typing import Callable, Optional
 
 from stagegate import fields
 from stagegate.clappia import DEFAULT_DOTENV, PAGE_SIZE, ClappiaClient, ClappiaError, Config, read_count
-from stagegate.fields import available, iso_date, parse_date
+from stagegate.fields import UNKNOWN, available, iso_date, parse_date, record_status
 from stagegate.inject import EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, guard_enabled, load_config
 from stagegate.profiles import (APP_LABELS, BACKFILL_FLAGS, LAB_SCALE, LS_KEY, PILOT, PILOT_KEY, PQ_KEY,
                                 PROJECT_QUERY, RD_KEY, RD_UPDATE, GuardedWriter, WriteRefused, changed,
@@ -46,17 +57,19 @@ from stagegate.profiles import (APP_LABELS, BACKFILL_FLAGS, LAB_SCALE, LS_KEY, P
 from stagegate.readback import ReadBack
 
 APPS = {"rd": RD_UPDATE, "labscale": LAB_SCALE, "pq": PROJECT_QUERY, "pilot": PILOT}
+APP_ARG = {app: name for name, app in APPS.items()}
 KEY_FIELD = {RD_UPDATE: RD_KEY, LAB_SCALE: LS_KEY, PROJECT_QUERY: PQ_KEY, PILOT: PILOT_KEY}
 DEFAULT_MAX_CALLS = 300
-REF = re.compile(r"COV\d+-[A-Z]{3}\d{6}-\d+-[0-9a-z]+/[^\s?#,\"'<>%]+")
+FILE_REF = re.compile(r"COV\d+-[A-Z]{3}\d{6}-(\d+-)?[0-9a-z]+/.+")    # matched against the whole item
 BROKEN_KEY = "v[object Object]"
+RMC_REJECTED_SKIP = "go-ahead would re-fire (RMC Rejected)"
+NEW, OLD = "new", "old"   # file-reference shapes: with / without the timestamp segment
 
 
 @dataclasses.dataclass(frozen=True)
 class Rule:
-    """flag <- "v" + parts (or "Yes"), when `when` holds. parts: (kind, field) with kind file | date; field None = no
-    field ID known yet (the flag is skipped and says so). when: (field, value) = that field equals value;
-    "filled" = the first part is filled; "always"."""
+    """flag <- "v" + parts (or "Yes"), when `when` holds. parts: (kind, field) with kind file | date.
+    when: (field, value) = that field equals value; "filled" = the first part is filled; "always"."""
     flag: str
     parts: tuple = ()
     when: object = "filled"
@@ -71,11 +84,10 @@ RULES = {
                 Rule("sg_process_sent", (("file", "process_writeup"),), ("process_send", "Yes")),
                 Rule("sg_goahead_sent", (("file", "paper_cost"), ("file", "final_cost_2")), ("give_goahe", "Yes")),
                 Rule("sg_norms_email_sent", (("file", "rm_norms_f"),)),
-                Rule("norms_sign_ref", (("file", "norms_sign"),))),                   # E4: signature
-    # The Project Query "Send to" field IDs for Process and Supply are not known yet (None): those flags are skipped.
+                Rule("norms_sign_ref", (("file", "norms_sign"),))),                   # E4: signature, same rule
     PROJECT_QUERY: (Rule("sg_rd_sent", (), ("send_to_rd", "Yes"), yes=True),
-                    Rule("sg_process_sent", (), (None, "Yes"), yes=True),
-                    Rule("sg_supp_sent", (), (None, "Yes"), yes=True),
+                    Rule("sg_process_sent", (), ("send_to_process", "Yes"), yes=True),
+                    Rule("sg_supp_sent", (), ("send_to_supp", "Yes"), yes=True),
                     Rule("sg_pdb_created", (), "always", yes=True)),
     PILOT: (Rule("rm_delivery_key", (("date", "order_plac"),)),
             Rule("rm_delivery_task", (("date", "final_rm_d"),))),                      # E5
@@ -83,64 +95,107 @@ RULES = {
 assert all({r.flag for r in rules} == BACKFILL_FLAGS[app] for app, rules in RULES.items())
 
 
-def _items(rec: dict, field: str) -> list:
+def _v(rec: dict, f: str) -> str:
+    return value((rec.get("submissionFieldValues") or {}).get(f)).strip()
+
+
+
+
+@dataclasses.dataclass(frozen=True)
+class Branch:
+    """An existing edit branch of the app that runs on any edit of a record matching `when`."""
+    name: str
+    what: str
+    when: Callable[[dict], bool]
+    interlock: bool = True    # --live refused unless --branches-off
+
+
+BRANCHES = {
+    RD_UPDATE: (Branch("approval_1", 'submission status = "RMC Approved" (or not readable) -> approval request to Aqeedat',
+                       lambda r: record_status(r)[0] in ("RMC Approved", UNKNOWN)),   # unknown: fail safe
+                Branch("if_3/if_4", "send_to_supply = Yes and task_for_s / task_for_s_1 filled -> archives and "
+                                    "recreates the Supply task, emails Aryan",
+                       lambda r: _v(r, "send_to_supply") == "Yes" and bool(_v(r, "task_for_s") or _v(r, "task_for_s_1")))),
+    LAB_SCALE: (Branch("if/if_6", "send_to_su = Yes -> creates, or archives and recreates, the Supply task, emails "
+                                  "team.supply", lambda r: _v(r, "send_to_su") == "Yes"),
+                Branch("if_5", "if_5 (same date re-written to the Task tracker; listed only)",
+                       lambda r: bool(_v(r, "sample_dis_1")), interlock=False)),
+}
+
+
+def _file_items(rec: dict, field: str) -> list:
+    """The file items of a field: the inner strings of the list-inside-a-list the API returns."""
     raw = (rec.get("submissionFieldValues") or {}).get(field)
-    raw = raw if isinstance(raw, list) else [raw]
-    return [x for x in raw if x not in (None, "")]
+    out = []
+
+    def walk(x):
+        if isinstance(x, list):
+            for y in x:
+                walk(y)
+        elif x not in (None, ""):
+            out.append(str(x))
+    walk(raw)
+    return out
+
+
+def _items(rec: dict, field: str) -> list:
+    return _file_items(rec, field)
 
 
 def file_ref(rec: dict, field: str) -> tuple:
-    """(reference or "", problem). "" for an empty field; a problem if it holds more than one file or does not match
-    the reference shape."""
-    items = _items(rec, field)
+    """(reference or "", shape NEW / OLD / "", problem). "" for an empty field; a problem if it holds more than one
+    file, a "%" in the name, or does not match FILE_REF."""
+    items = _file_items(rec, field)
     if not items:
-        return "", ""
+        return "", "", ""
     if len(items) > 1:
-        return "", f"{field} holds {len(items)} files"
-    s = str(items[0])
-    found = list(REF.finditer(s))
-    # a match cut short by "%" is a percent-encoded name: the workflow sees the raw name, so the key cannot be matched
-    if len(found) != 1 or s[found[0].end():found[0].end() + 1] == "%":
-        shown = s if len(s) <= 70 else s[:67] + "..."
-        return "", f"{field} does not match the reference shape: {shown!r}"
-    return found[0].group(0), ""
+        return "", "", f"{field} holds {len(items)} files"
+    s = items[0]
+    shown = s if len(s) <= 70 else s[:67] + "..."
+    if "%" in s:
+        return "", "", f"{field} has a percent-encoded name: {shown!r}"
+    m = FILE_REF.fullmatch(s)
+    if m is None:
+        return "", "", f"{field} does not match the reference shape: {shown!r}"
+    return s, (NEW if m.group(1) else OLD), ""
 
 
 def key_for(rule: Rule, rec: dict, label: str = "") -> tuple:
-    """(key or None, why not). None + "" = the rule does not apply to this record (nothing to write). A field missing
-    from the record is empty, unless it is a v2 field not available yet (fields.available)."""
+    """(key or None, why not, shape). None + "" = the rule does not apply to this record (nothing to write). shape:
+    OLD if any file part has the old shape, NEW if it has file parts, else "". A field missing from the record is
+    empty, unless it is a v2 field not available yet (fields.available)."""
     if rule.when == "always":
         pass
     elif rule.when == "filled":
         kind, f = rule.parts[0]
-        if not _items(rec, f):
-            return None, ""
+        if not _file_items(rec, f):
+            return None, "", ""
     else:
         f, want = rule.when
-        if f is None:
-            return None, "source field ID not known yet"
         if not available(label, rec, f):
-            return None, f"{f} not available yet"
-        if value((rec.get("submissionFieldValues") or {}).get(f)).strip() != want:
-            return None, ""
+            return None, f"{f} not available yet", ""
+        if _v(rec, f) != want:
+            return None, "", ""
     if rule.yes:
-        return "Yes", ""
-    key = "v"
+        return "Yes", "", ""
+    key, shapes = "v", set()
     for kind, f in rule.parts:
         if not available(label, rec, f):
-            return None, f"{f} not available yet"
+            return None, f"{f} not available yet", ""
         if kind == "date":
-            raw = value((rec.get("submissionFieldValues") or {}).get(f)).strip()
+            raw = _v(rec, f)
             d = parse_date(raw)
             if raw and d is None:
-                return None, f"{f} {raw!r} is not a date"
+                return None, f"{f} {raw!r} is not a date", ""
             key += iso_date(d) if d else ""
         else:
-            ref, prob = file_ref(rec, f)
+            ref, shape, prob = file_ref(rec, f)
             if prob:
-                return None, prob
+                return None, prob, ""
             key += ref
-    return key, ""
+            if shape:
+                shapes.add(shape)
+    return key, "", (OLD if OLD in shapes else NEW if shapes else "")
 
 
 @dataclasses.dataclass
@@ -149,31 +204,62 @@ class RecordPlan:
     sid: str
     write: dict = dataclasses.field(default_factory=dict)     # flag -> key (fields the live app has)
     later: dict = dataclasses.field(default_factory=dict)     # flag -> key (field not available yet: after go-live)
+    shapes: dict = dataclasses.field(default_factory=dict)    # flag -> NEW / OLD (file keys only)
     skip: list = dataclasses.field(default_factory=list)      # "flag (why)"
     same: list = dataclasses.field(default_factory=list)      # flags already holding their key
+    skip_record: str = ""                                      # the whole record is left alone (why)
+    branches: list = dataclasses.field(default_factory=list)  # Branch objects an edit of this record would run
+
+    @property
+    def edited(self) -> bool:
+        """The record gets an edit (now or once the flag fields are live)."""
+        return bool(self.write or self.later)
+
+    @property
+    def old_shape(self) -> bool:
+        return OLD in self.shapes.values()
+
+    @property
+    def interlocked(self) -> list:
+        return [b for b in self.branches if b.interlock]
 
 
 def plan_record(app: str, rec: dict) -> RecordPlan:
     v = rec.get("submissionFieldValues") or {}
     p = RecordPlan(value(v.get(KEY_FIELD[app])).strip(), rec.get("submissionId", ""))
     label = APP_LABELS[app]
+    if app == RD_UPDATE and _v(rec, "give_goahe") == "Yes" and record_status(rec)[0] == "RMC Rejected":
+        p.skip_record = RMC_REJECTED_SKIP
+        return p
     for rule in RULES[app]:
-        key, why = key_for(rule, rec, label)
+        key, why, shape = key_for(rule, rec, label)
         if key is None:
             if why:
                 p.skip.append(f"{rule.flag} ({why})")
             continue
         if not available(label, rec, rule.flag):
             p.later[rule.flag] = key
-            continue
-        cur = value(v.get(rule.flag)).strip()
-        if cur == key:
-            p.same.append(rule.flag)
-        elif cur and cur != BROKEN_KEY:
-            p.skip.append(f"{rule.flag} (holds a different value {cur!r}; not overwritten)")
         else:
+            cur = _v(rec, rule.flag)
+            if cur == key:
+                p.same.append(rule.flag)
+                continue
+            if cur and cur != BROKEN_KEY:
+                p.skip.append(f"{rule.flag} (holds a different value {cur!r}; not overwritten)")
+                continue
             p.write[rule.flag] = key
+        if shape:
+            p.shapes[rule.flag] = shape
+    p.branches = [b for b in BRANCHES.get(app, ()) if b.when(rec)]
     return p
+
+
+_MULTI = re.compile(r"^(\w+) \(\w+ holds (\d+) files\)$")
+
+
+def _multi_file(p: RecordPlan) -> list:
+    """(flag, number of files) for the flags of `p` skipped because a part holds more than one file."""
+    return [(m.group(1), int(m.group(2))) for m in map(_MULTI.match, p.skip) if m]
 
 
 def estimate(reads: int, plans: list, live_v2: bool) -> int:
@@ -187,15 +273,34 @@ def _flags(d: dict) -> str:
     return "; ".join(f"{k}={v}" for k, v in d.items())
 
 
+def interlock_problem(plans: list) -> str:
+    """The interlocked branches the live edits of `plans` would run, with counts ("" = none)."""
+    counts = {}
+    for p in plans:
+        if p.write:
+            for b in p.interlocked:
+                counts[b] = counts.get(b, 0) + 1
+    return "; ".join(f"{b.name} ({b.what}): {n} record(s)" for b, n in counts.items())
+
+
+def live_check_candidates(plans: list, n: int = 3) -> list:
+    """Up to n old-shape records that run no interlocked branch: candidates for the one-record live check."""
+    return [p for p in plans if p.old_shape and not p.interlocked][:n]
+
+
 def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX_CALLS, env: Optional[dict] = None,
                  dotenv_path: Optional[Path] = DEFAULT_DOTENV,
                  client_factory: Callable[[Config], ClappiaClient] = ClappiaClient, out=None,
-                 sleep: Callable[[float], None] = time.sleep) -> int:
+                 sleep: Callable[[float], None] = time.sleep, all_records: bool = False,
+                 record: Optional[str] = None, branches_off: bool = False) -> int:
     import sys
     out, cmd = (sys.stdout if out is None else out), "backfill-flags"
     app = APPS.get(app_name)
     if app is None:
         print(f"{cmd} refused: --app {app_name!r} is not one of {', '.join(APPS)}. Nothing done.", file=out)
+        return EXIT_REFUSED
+    if all_records and record:
+        print(f"{cmd} refused: give --all-records or --record, not both. Nothing done.", file=out)
         return EXIT_REFUSED
     label = APP_LABELS[app]
     cfg = load_config(env, dotenv_path)
@@ -209,8 +314,9 @@ def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX
     from stagegate.crams import V2_SWITCH, _library
     fields.reset_not_available(_library().settings.get(V2_SWITCH))
     client = client_factory(cfg)
-    print(f"{cmd} (crams): {label} {app}, {'LIVE' if live else 'DRY RUN, read only'}; --max-calls {max_calls}",
-          file=out)
+    scope_name = (f"record {record}" if record else "every record" if all_records else "allow-listed projects only")
+    print(f"{cmd} (crams): {label} {app}, {'LIVE' if live else 'DRY RUN, read only'}; scope for --live: "
+          f"{scope_name}; --max-calls {max_calls}", file=out)
     r0 = read_count()
     try:
         records = client.get_submissions(app)         # every record of the app, once
@@ -219,49 +325,111 @@ def run_backfill(app_name: str, live: bool = False, max_calls: int = DEFAULT_MAX
         return EXIT_ERRORS
     reads = read_count() - r0
     plans = [plan_record(app, r) for r in records]
-    not_available = sorted({f for p in plans for f in p.later})
-    for f in not_available:
+    statuses = {r.get("submissionId", ""): record_status(r) for r in records}
+    if record:
+        plans = [p for p in plans if p.sid == record]
+        if not plans:
+            print(f"{cmd} refused: record {record} not found in {label}. Nothing written.", file=out)
+            return EXIT_REFUSED
+    for f in sorted({f for p in plans for f in p.later}):
         fields.RUN.note(label, f, out)
 
     print(f"\n{'project':9} {'record':13} flags", file=out)
     for p in plans:
         parts = []
+        if p.skip_record:
+            parts.append("skip record: " + p.skip_record)
         if p.write:
             parts.append(("would write" if not live else "write") + ": " + _flags(p.write))
         if p.later:
             parts.append("after v2 go-live: " + _flags(p.later))
+        if p.old_shape:
+            parts.append("old-shape key: " + ", ".join(f for f, s in p.shapes.items() if s == OLD))
         if p.same:
             parts.append("already set: " + ", ".join(p.same))
         if p.skip:
             parts.append("skip: " + "; ".join(p.skip))
+        if p.edited and p.branches:
+            parts.append("runs: " + ", ".join(b.name for b in p.branches))
         print(f"{p.pc or '-':9} {p.sid:13} " + (" | ".join(parts) or "nothing to write"), file=out)
 
-    with_flags = [p for p in plans if p.write or p.later]
-    est = estimate(reads, plans, live_v2=False)
-    est_v2 = estimate(reads, plans, live_v2=True)
-    skipped = sum(1 for p in plans for s in p.skip if "not known yet" not in s)
-    print(f"\n{label}: {len(records)} record(s); {len(with_flags)} need flags "
-          f"({sum(1 for p in plans if p.write)} now, {sum(1 for p in plans if p.later and not p.write)} only after "
-          f"v2 go-live); {sum(len(p.write) + len(p.later) for p in plans)} flag(s); {skipped} flag(s) skipped "
-          "(key not matched exactly or field not readable)", file=out)
+    listed = [p for p in plans if p.pc in allowed]
+    scopes = (("allow-listed", listed), ("all records", plans)) if not record else ((f"record {record}", plans),)
+    chosen = plans if (record or all_records) else listed
+    print(f"\n{label}: {len(records)} record(s) read", file=out)
+    for name, ps in scopes:
+        edited = [p for p in ps if p.edited]
+        print(f"  {name}: {len(ps)} record(s); {len(edited)} need flags ({sum(1 for p in ps if p.write)} now, "
+              f"{sum(1 for p in ps if p.later and not p.write)} only after v2 go-live); "
+              f"{sum(len(p.write) + len(p.later) for p in ps)} flag(s); "
+              f"{sum(len(p.skip) for p in ps)} flag(s) skipped; {sum(1 for p in ps if p.skip_record)} record(s) "
+              f"skipped whole; API calls for --live: {estimate(reads, ps, False)} now, "
+              f"{estimate(reads, ps, True)} once every flag field is live (v2)", file=out)
+    print("  flags (all records)      new-shape  old-shape  other", file=out)
     for rule in RULES[app]:
-        n = sum(1 for p in plans if rule.flag in p.write or rule.flag in p.later)
-        print(f"  {rule.flag:22} {n}", file=out)
-    print(f"estimated API calls for --live: {est} now ({reads} read(s) + edits + read-back); {est_v2} once every "
-          f"flag field is live (v2); --max-calls {max_calls}", file=out)
-    outside = sorted({p.pc for p in with_flags if p.pc not in allowed})
-    if outside:
-        print(f"note: {len(outside)} project(s) not on data/sg_allowlist.txt; --live does not write their records",
+        ks = [p.shapes.get(rule.flag, "") for p in plans if rule.flag in p.write or rule.flag in p.later]
+        print(f"    {rule.flag:22} {ks.count(NEW):9}  {ks.count(OLD):9}  {ks.count(''):5}", file=out)
+    if BRANCHES.get(app):
+        print("  edit branches an edit would run (records that get flags: allow-listed / all records)", file=out)
+        for b in BRANCHES[app]:
+            n = [sum(1 for p in ps if p.edited and b in p.branches) for ps in (listed, plans)]
+            print(f"    {b.name:10} {n[0]:4} / {n[1]:<4} {b.what}", file=out)
+    rmc = sum(1 for p in plans if p.skip_record)
+    if rmc:
+        print(f"  {RMC_REJECTED_SKIP}: {rmc} record(s) skipped whole", file=out)
+    if app == RD_UPDATE:
+        where = sorted({w for _, w in statuses.values() if w})
+        print(f"  submission status ({{$status}}) read from: {', '.join(where) or 'NOT FOUND'}", file=out)
+        if not where and records:
+            print(f"  WARNING: no record carries a submission status (top-level keys of {records[0].get('submissionId')}:"
+                  f" {', '.join(sorted(records[0]))}); approval_1 counts every record and --live needs --branches-off",
+                  file=out)
+        counts = {}
+        for p in plans:
+            if p.edited:
+                st = statuses.get(p.sid, (UNKNOWN, ""))[0]
+                counts[st or "(not readable)"] = counts.get(st or "(not readable)", 0) + 1
+        print("  submission status of records that get flags (all records): "
+              + (", ".join(f"{k} {n}" for k, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"),
               file=out)
+    multi = sorted(((rule_flag, p.pc, p.sid, n) for p in plans for rule_flag, n in _multi_file(p)),
+                   key=lambda t: (t[0], t[1], t[2]))
+    if multi:
+        print(f"  skipped: more than one file ({len(multi)} flag(s))", file=out)
+        print(f"    {'flag':22} {'project':9} {'record':13} files", file=out)
+        for flag, pc, sid, n in multi:
+            print(f"    {flag:22} {pc or '-':9} {sid:13} {n}", file=out)
+
+    if any(p.old_shape for p in plans):
+        safe = live_check_candidates([p for p in plans if p.edited])
+        arg = APP_ARG[app]
+        if safe:
+            print(f"\nFirst live step: backfill-flags --app {arg} --record <one of the records below> --live, then one "
+                  "UI edit on that record and check the workflow log shows no step fired, before --all-records --live.",
+                  file=out)
+            for p in safe:
+                print(f"  candidate: {p.pc or '-':9} {p.sid:13} old-shape key: "
+                      + ", ".join(f for f, sh in p.shapes.items() if sh == OLD), file=out)
+        else:
+            print(f"\nFirst live step: no old-shape record runs none of the side-effect branches; the one-record live "
+                  f"check of the old shape needs --branches-off (steps switched off) or a record chosen by hand.",
+                  file=out)
     if not live:
         print("\nDRY RUN: nothing written. Add --live to write (after the app's v2 is live).", file=out)
         return EXIT_OK
 
+    est = estimate(reads, chosen, live_v2=False)
     if est > max_calls:
         print(f"{cmd} refused: estimated {est} API calls exceed --max-calls {max_calls}. Nothing written.", file=out)
         return EXIT_REFUSED
+    todo = [p for p in chosen if p.write]
+    locked = interlock_problem(todo)
+    if locked and not branches_off:
+        print(f"{cmd} refused: these edits would run existing edit branches. Switch these steps off in the Clappia "
+              f"designer for the go-live window, then re-run with --branches-off: {locked}. Nothing written.",
+              file=out)
+        return EXIT_REFUSED
     writer = GuardedWriter(client, "backfill")
-    todo = [p for p in plans if p.write and p.pc in allowed]
     try:
         for p in todo:
             writer.check("edit", app, p.write)       # refused before the first write

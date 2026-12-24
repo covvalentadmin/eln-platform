@@ -49,10 +49,10 @@ from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, g
 from stagegate.pilot import entry_violations, refuse
 from stagegate.profiles import (CHECKLIST, CHEMIST_BASELINE, CLEARED_BY_GATE, DEV_TYPE, DEV_TYPES, G3_READY,
                                 GATE_LABELS, LAB_SCALE, LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, LS_REFIRE,
-                                MULTI_SELECT, PD_KEY, PILOT, PILOT_KEY, PILOT_STARTED, PQ_DEV_FAM, PQ_KEY,
+                                LS_SEND_TO_SUPPLY, MULTI_SELECT, PD_KEY, PILOT, PILOT_KEY, PILOT_STARTED, PQ_DEV_FAM, PQ_KEY,
                                 PROCESS_DESIGN, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED,
                                 PT_GATE, PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_RISK_FIELDS,
-                                PT_ROLE_FIELDS, PT_SEND, PT_SWITCH, RD_KEY, RD_STATUS, RD_STATUS_TEXT, RD_UPDATE,
+                                PT_ROLE_FIELDS, PT_SEND, PT_SWITCH, RD_KEY, RD_STATUS_TEXT, RD_UPDATE,
                                 READY_FIELD, RISK_MAX_COPIES, RISK_SELECT_FIELDS, SELECT_FIELDS, SOURCING, SR_KEY,
                                 STAGE_RANK, WORKFLOW_GUARDED, GuardedWriter, WriteRefused, changed, crams_settings,
                                 fill_problems, load_allowlist, next_cleared, parse_test_codes, rfv, split_baselined,
@@ -85,6 +85,7 @@ PRE_PILOT = CHECKPOINT_LABELS["pre_pilot"]
 LS_SWITCH, CHECKLIST_SWITCH, SOURCING_SWITCH = "LABSCALE_FIRE_ONCE_LIVE", "CHECKLIST_EDITS_LIVE", "SOURCING_WRITES_LIVE"
 V2_SWITCH = "V2_LIVE_APPS"   # app labels whose live version is v2: their v2 fields count as available (fields.py)
 LS_REFIRE_TEXT = "Lab Scale workflow would re-fire"
+LS_SUPPLY_TEXT = f"{LS_REFIRE_TEXT} (Send to Supply = Yes)"
 FAMILIARIZATION_PATH = DATA_DIR / "g2_familiarization.yaml"
 
 
@@ -590,11 +591,12 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
         print(f"  evidence {item_id}: " + ("closed by source; " if c.closed else "manual; " if c.manual else "open; ")
               + (c.evidence or "-"), file=out)
     for r in st.rd:
-        s = value(r.get("submissionFieldValues", {}).get(RD_STATUS)).strip()
+        s = fields.record_status(r)[0] or ""          # the submission status, not a form field (V5.1)
         if s in RD_STATUS_TEXT:   # E3
             print(f"  R&D Update {r.get('submissionId', '')}: status {s!r} = {RD_STATUS_TEXT[s]}", file=out)
 
     rows, writer, ts = [], GuardedWriter(client, "engine"), utc_stamp(now())
+    chemist_to = ""          # V5.1: the new chemist once its C0-0b Note exists; sg_chemist_baseline then follows
     upd = "would update" if dry_run else "updated"
     own = rb is None
     rb = read_back(client, pc, sleep, out) if own else rb
@@ -644,6 +646,10 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
                 rows.append(("error", f"Checklist item {note.idempotency_key}", "not created: " + "; ".join(probs)))
             else:
                 _create_items(writer, items, set(real_keys), dry_run, rows, rb, confirm=False)
+                # V5.1: the baseline follows the chemist only once the Note exists (or would be created)
+                if any(t == f"Checklist item {note.idempotency_key}" and s in ("created", "would create", "skipped")
+                       for s, t, _ in rows):
+                    chemist_to = first_address(st.pm.get("chemist_email", ""))
         # 2. auto-evidence edits on existing items (CHECKLIST_EDITS_LIVE)
         for item_id, rec, edit in checklist_edits(st, gate, closures):
             write(CHECKLIST, rec, to_payload(edit, SELECT_FIELDS[CHECKLIST]),
@@ -656,7 +662,7 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
                      "checkpoint_status": checkpoint,
                      **{READY_FIELD[g]: v for g, v in ready.items()},
                      PT_CLEARED: cleared}
-        pt_wanted.update(fields.RUN.drop("Project Tracker", st.pt, v5_pt_fields(st, current, baselined), out))
+        pt_wanted.update(fields.RUN.drop("Project Tracker", st.pt, v5_pt_fields(st, current, baselined, chemist_to), out))
         pt_ok = write(PROJECT_TRACKER, st.pt, to_payload(pt_wanted, sel_pt), "Project Tracker",
                       stamp="last_engine_run")
         # 4. Lab Scale (V5 ticket #1) and Sourcing Readiness (addendum A); Project Query is never written
@@ -734,9 +740,10 @@ def checklist_edits(st: State, gate: str, closures: dict) -> list:
     return out
 
 
-def v5_pt_fields(st: State, current: str, baselined: list) -> dict:
+def v5_pt_fields(st: State, current: str, baselined: list, chemist_to: str = "") -> dict:
     """Project Tracker fields status adds in V5 (addendum A): dev_type (from Project Query dev_fam; "Not sure" or
-    empty: left as it is), sg_g3_ready at G3, sg_chemist_baseline while empty (write once, never overwritten)."""
+    empty: left as it is), sg_g3_ready at G3, sg_chemist_baseline: filled while empty, and set to the new chemist
+    (chemist_to) once the C0-0b Note for the change exists (V5.1, ticket item 4)."""
     want = {}
     q = st.query[0] if len(st.query) == 1 else None
     if q is not None and available("Project Query", q, PQ_DEV_FAM):
@@ -749,7 +756,9 @@ def v5_pt_fields(st: State, current: str, baselined: list) -> dict:
         done = "G3" in baselined or st.cleared() == "Campaign" or (bool(crit) and all(is_closed(r) for r in crit))
         want[G3_READY] = "Yes" if done else "No"
     chemist = first_address(st.pm.get("chemist_email", ""))
-    if chemist and not st.pm.get(CHEMIST_BASELINE, "").strip():
+    if chemist_to:
+        want[CHEMIST_BASELINE] = chemist_to
+    elif chemist and not st.pm.get(CHEMIST_BASELINE, "").strip():
         want[CHEMIST_BASELINE] = chemist
     return want
 
@@ -781,7 +790,8 @@ def l8_ok(st: State, baselined: list) -> str:
 def write_lab(st: State, checkpoint: str, baselined: list, settings: dict, write, rows, out) -> None:
     """Lab Scale (V5 ticket #1): sg_enabled, checkpoint_status, sg_l8_ok, only what changed. Until Lab Scale v2 is
     live (LABSCALE_FIRE_ONCE_LIVE), a record is written only if send_to_pd <> "Yes" and order_plac and rm_deliver
-    are empty; otherwise its workflow would re-fire, and it is skipped."""
+    are empty; otherwise its workflow would re-fire, and it is skipped. V5.1: send_to_su = "Yes" is always skipped
+    (branches if / if_6 recreate the Supply task on every edit; no fire-once flag)."""
     target = "Lab Scale"
     if not st.lab:
         rows.append(("info", target, f"no Lab Scale record with {LS_KEY} {st.pc}; not written"))
@@ -790,6 +800,9 @@ def write_lab(st: State, checkpoint: str, baselined: list, settings: dict, write
         rows.append(("error", target, f"{len(st.lab)} Lab Scale records for {st.pc}; fix duplicates by hand"))
         return
     rec = st.lab[0]
+    if rfv(rec).get(LS_SEND_TO_SUPPLY, "").strip() == "Yes":           # V5.1: whatever LABSCALE_FIRE_ONCE_LIVE says
+        rows.append(("skipped", f"{target} {rec.get('submissionId', '')}", f"{LS_SUPPLY_TEXT}; not written"))
+        return
     why = "" if switch_on(settings, LS_SWITCH) else labscale_refire(rec)
     if why:
         rows.append(("skipped", f"{target} {rec.get('submissionId', '')}", f"{LS_REFIRE_TEXT} ({why}); not written"))

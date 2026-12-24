@@ -67,7 +67,9 @@ writes its fields (`profiles.WORKFLOW_GUARDED`): `status` reads it and shows "no
 V5 Lab Scale safety rule: `status` writes Lab Scale again, only the values that changed, and skips a record whose
 edit workflow would re-fire (send_to_pd = Yes, or order_plac or rm_deliver filled): "Lab Scale workflow would re-fire
 (...); not written". Set `LABSCALE_FIRE_ONCE_LIVE: true` in `data/settings.yaml` once Lab Scale v2 (fire-once flags)
-is live.
+is live. V5.1: a record with send_to_su = Yes is always skipped, also with that switch on ("Lab Scale workflow would
+re-fire (Send to Supply = Yes)"): branches if / if_6 create, or archive and recreate, the Supply task and email
+team.supply on every edit, and v2 has no fire-once flag for them.
 
 V5 switches in `data/settings.yaml`, all `false` until checked live; off, a live run lists the edits as "would ..."
 and makes none of them:
@@ -107,7 +109,9 @@ P-7, P-8) is closed; once the pilot has started (pilot_ini_1 filled) it always s
 started" (addendum C). V5 auto-evidence: G1-09 closes only when R&D Update norms_status = Approved, budget_sample_file
 and pm_sign_sample are filled; G3 items get evidence from Process Design, Project Tracker, Sourcing Readiness and
 4. Pilot (Critical items: evidence only, the approver decides; a field without an ID yet: "source not built yet").
-A change of chemist_email from sg_chemist_baseline creates one `C0-0b` Note (hand over the PHA Level 1 file).
+A change of chemist_email from sg_chemist_baseline creates one `C0-0b` Note "Chemist changed from <previous> to
+<new>" (hand over the PHA Level 1 file; key = previous + new email); once it exists, status sets sg_chemist_baseline
+to the new email (V5.1). A failed Note leaves the baseline, so the next run tries again.
 
 ## Baseline (V4)
 
@@ -166,16 +170,29 @@ Costing (L-7) is done and signed by the R&D lead (no BD POC fallback); the finan
 At v2 go-live each workflow step fires once per round and keeps a key in a flag field; records that went round before
 v2 have no key. `backfill-flags` writes the key the workflow would compute, so the steps stay quiet.
 ```
-python -m stagegate backfill-flags --profile crams --app rd            # dry run: one row per record + API calls
-python -m stagegate backfill-flags --profile crams --app labscale --max-calls 300 --live
+python -m stagegate backfill-flags --profile crams --app rd                      # dry run: every record, both scopes
+python -m stagegate backfill-flags --profile crams --app rd --record ZCC64374687 --live
+python -m stagegate backfill-flags --profile crams --app labscale --all-records --branches-off --live
 ```
 - `--app rd | labscale | pq | pilot`. Reads the app once; one edit per record, flag fields only (addendum D/E),
-  never a trigger field; one read-back. `--live` is refused when the estimated calls exceed `--max-calls` (300) and
-  writes only allow-listed projects.
-- Keys: file / signature = "v" + Clappia's file reference; two-file keys (pd_docs_sent, sg_goahead_sent) join both
-  references, an empty file adds ""; date = "v" + YYYY-MM-DD; Project Query = "Yes". A key that cannot be matched
-  exactly (more than one file, not the reference shape) is skipped and named in the table. A flag holding
-  "v[object Object]" is overwritten; any other value is left as it is.
+  never a trigger field; one read-back.
+- Scope of `--live`: allow-listed projects (default), every record (`--all-records`), or one record (`--record
+  <submissionId>`, allow-listed or not). The dry run shows the counts and API calls for both scopes. `--live` is
+  refused when the estimate for the chosen scope exceeds `--max-calls` (300).
+- Keys: file / signature = "v" + the file item exactly as the API returns it (the inner string of the list inside a
+  list), when it matches `COV<digits>-<app code>-[<timestamp>-]<id>/<name>`; two-file keys (pd_docs_sent,
+  sg_goahead_sent) join both, an empty file adds ""; date = "v" + YYYY-MM-DD; Project Query = "Yes". Skipped and named
+  in the table: more than one file, a "%" in the name, any other shape. A flag holding "v[object Object]" is
+  overwritten; any other value is left as it is.
+- New-shape keys (with the timestamp) are confirmed on O459E7; old-shape keys (no timestamp, other app codes) are
+  counted apart and stay unconfirmed until go-live. When any exist, the footer lists up to 3 old-shape records that
+  run no side-effect branch, as candidates for a one-record live check before `--all-records --live`.
+- R&D records with give_goahe = Yes and status "RMC Rejected" are skipped whole: "go-ahead would re-fire (RMC Rejected)".
+- Side effects: every edit also runs the app's existing edit branches; the table lists them per record (`runs:`) and
+  the summary counts them. `--live` is refused while a record in scope would run R&D Update approval_1 (status = RMC
+  Approved) or if_3 / if_4 (send_to_supply = Yes with a Supply task), or Lab Scale if / if_6 (send_to_su = Yes), unless
+  `--branches-off` confirms those steps are switched off in the Clappia designer. Lab Scale if_5 (sample_dis_1 filled)
+  is listed only.
 - Run `--live` only after the app's v2 is live: the edits trigger the edit workflows.
 
 ## Read-after-write check (V3.3)

@@ -216,10 +216,12 @@ def confirm_chemist_item(pc: str, gate: str, name: str, n: int, last: str) -> It
 def chemist_changed_item(pc: str, gate: str, old: str, new: str) -> Item:
     """C0-0b (V5, ticket #4): the chemist changed from `old` (Project Tracker sg_chemist_baseline) to `new`
     (chemist_email). A Note acknowledged by the R&D lead's signer, at the project's current gate; one per change:
-    the idempotency key carries the new email (<pc>|<gate>|C0-0b|<new>)."""
-    text = f"Chemist changed from {old} to {new}: hand over the PHA Level 1 file and executive summary"
-    return Item(pc, gate, CHEMIST_CHANGED, "Core template", "Chemist changed", text, "Note",
-                approver_role="R&D lead", approver_roles=["R&D lead"], checkpoint="gate", key_extra=new.casefold())
+    the idempotency key carries both emails (<pc>|<gate>|C0-0b|<old>><new>). status then sets sg_chemist_baseline
+    to `new` (V5.1)."""
+    return Item(pc, gate, CHEMIST_CHANGED, "Core template", f"Chemist changed from {old} to {new}",
+                "Hand over the PHA Level 1 file and executive summary to the new chemist", "Note",
+                approver_role="R&D lead", approver_roles=["R&D lead"], checkpoint="gate",
+                key_extra=f"{old.casefold()}>{new.casefold()}")
 
 
 def refuse_unsigned(cmd: str, problems: list, out) -> None:

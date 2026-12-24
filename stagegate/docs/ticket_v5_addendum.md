@@ -8,7 +8,7 @@ Read with `docs\ticket_v5.md`. Adds what the Clappia v2 builds of 23 Dec need fr
 |---|---|---|
 | Project Tracker | `dev_type` | "Development" or "Familiarization", copied from 1. Project Query `dev_fam` ("Not sure" → leave empty). Drives `data/g2_familiarization.yaml` (item 3) |
 | Project Tracker | `sg_g3_ready` | "Yes" when every G3 Critical item is closed or baselined, else "No". Baselined projects already in Campaign → "Yes" |
-| Project Tracker | `sg_chemist_baseline` | Chemist email at baseline (item 4). Write once; never overwrite |
+| Project Tracker | `sg_chemist_baseline` | Chemist email at baseline (item 4). When chemist_email changes, status creates the C0-0b Note, then sets it to the new email |
 | Sourcing Readiness | `sr_lines_pass` | Summary per stage, e.g. "Lab 3/3 · Pilot 1/4", over the repeating RM lines (`rm_stage`; passed = `rm_coa_status` Pass AND `rm_qc_sign` present) |
 | Sourcing Readiness | `sr_ready_lab`, `sr_ready_pilot`, `sr_ready_comm` | "Yes" when that stage has ≥ 1 line and all its lines passed, else "No". One Sourcing Readiness record per project (not per stage); `sr_stage` / `sr_ready` are being deleted |
 

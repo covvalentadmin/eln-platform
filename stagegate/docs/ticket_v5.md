@@ -44,7 +44,7 @@ Hard stop P-1 keeps G3 Red; "Pilot may start" (new `checkpoint_status` text at G
 - G1-09: each of the 3 conditions false → open; all true → closed.
 - Familiarization: drop list honoured; empty list = full G2.
 - Chemist change: first run fills baseline only; change → one Note; re-run → no duplicate.
-- G3: preview/dry-run counts (11 items, 5 Critical incl. 1 hard stop), open-gate idempotent, status light, `sg_cleared_stage` → Campaign only on Green, never backwards.
+- G3: preview/dry-run counts (11 items, 4 Critical incl. 1 hard stop), open-gate idempotent, status light, `sg_cleared_stage` → Campaign only on Green, never backwards.
 - All 633 existing tests stay green.
 
 ## Run order after merge

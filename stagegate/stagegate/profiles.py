@@ -80,7 +80,7 @@ READY_FIELD = {"G1": "sg_g1_ready", "G2": "sg_g2_ready"}
 # baselined / the project is already in Campaign). Written only for projects at G3, so G1/G2 writes are unchanged.
 G3_READY = "sg_g3_ready"
 DEV_TYPE = "dev_type"                       # Project Tracker, from Project Query dev_fam (addendum A)
-CHEMIST_BASELINE = "sg_chemist_baseline"    # Project Tracker: the chemist the checklist was built for (write once)
+CHEMIST_BASELINE = "sg_chemist_baseline"    # Project Tracker: the chemist the checklist was built for
 PILOT_STARTED = "pilot_ini_1"               # Project Tracker: filled once the pilot has started (addendum C)
 PQ_DEV_FAM = "dev_fam"
 DEV_TYPES = ("Development", "Familiarization")
@@ -118,6 +118,9 @@ PQ_KEY, PQ_CATEGORY = "project_co", "current_st_2"
 # V5 Lab Scale safety rule (ticket #1): until Lab Scale v2 (fire-once flags) is live, an edit re-runs these
 # workflow steps on the record's current values. A record is written only if none of them is set.
 LS_REFIRE = (("send_to_pd", "Yes"), ("order_plac", None), ("rm_deliver", None))   # None: any non-empty value
+# V5.1: branches "if" / "if_6" (send_to_su = Yes) create, or archive and recreate, the Supply task and email
+# team.supply on EVERY edit; v2 has no fire-once flag for them, so this check stays when LABSCALE_FIRE_ONCE_LIVE is on.
+LS_SEND_TO_SUPPLY = "send_to_su"
 
 # ---------------------------------------------------------------- V5 read-only evidence sources
 # Process Design (QPG427984): every field the script reads, in one map. None = no field ID yet: the item stays
@@ -164,7 +167,8 @@ CHECKLIST_EDITS = frozenset({"evidence_url", "ticked"})
 # V4.1: role fields baseline may fill, CREATE-ONLY: written only while empty (fill_problems, checked before the edit).
 BASELINE_ROLE_FILLS = frozenset({"sponsor_email", "project_lead_email", "rd_lead_email", "chemist_email",
                                  "analytical_lead_email", "procurement_email", "process_lead_email"})
-CREATE_ONLY = BASELINE_ROLE_FILLS | {CHEMIST_BASELINE}     # V5: sg_chemist_baseline is written once, never overwritten
+# V5: baseline fills sg_chemist_baseline only while empty; status moves it to the new chemist after a C0-0b Note (V5.1)
+CREATE_ONLY = BASELINE_ROLE_FILLS | {CHEMIST_BASELINE}
 BASELINE_PT_WRITES = frozenset({PT_GATE, PT_CLEARED, PT_BLOCKERS, *READY_FIELD.values(), *BASELINE_ROLE_FILLS,
                                 G3_READY, DEV_TYPE, CHEMIST_BASELINE,
                                 "checkpoint_status"})      # V5 addendum C: "Yes — pilot already started (baselined)"

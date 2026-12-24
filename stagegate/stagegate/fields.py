@@ -78,6 +78,38 @@ class NotAvailable:
         return keep
 
 
+UNKNOWN = None   # submission status not found in the record
+_STATUS_KEYS = ("status", "submissionStatus", "$status")
+_META_KEYS = ("submissionMetaData", "submissionMetadata", "metaData", "metadata", "meta")
+
+
+def _status_text(x) -> Optional[str]:
+    if isinstance(x, dict):
+        x = next((x[k] for k in ("statusName", "name", "status", "value") if k in x), None)
+    if isinstance(x, list):
+        x = x[0] if len(x) == 1 else None
+    return x.strip() if isinstance(x, str) else None
+
+
+def record_status(rec: dict) -> tuple:
+    """(submission status, where it was found) or (UNKNOWN, ""). The workflow's {$status} is the SUBMISSION status
+    (a standard field, "$status" in API filters), not a form field: it is read outside submissionFieldValues
+    (top level, or a metadata block), with "$status" inside submissionFieldValues as a last resort."""
+    for k in _STATUS_KEYS:
+        if k in rec and _status_text(rec[k]) is not None:
+            return _status_text(rec[k]), k
+    for m in _META_KEYS:
+        meta = rec.get(m)
+        if isinstance(meta, dict):
+            for k in _STATUS_KEYS:
+                if k in meta and _status_text(meta[k]) is not None:
+                    return _status_text(meta[k]), f"{m}.{k}"
+    sv = (rec.get("submissionFieldValues") or {}).get("$status")
+    if _status_text(sv) is not None:
+        return _status_text(sv), "submissionFieldValues.$status"
+    return UNKNOWN, ""
+
+
 RUN = NotAvailable()   # reset at the start of every crams command (reset_not_available)
 
 

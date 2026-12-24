@@ -30,6 +30,14 @@ def raw(**vals):
             "submissionFieldValues": {k: (v if isinstance(v, list) else [v]) for k, v in vals.items()}}
 
 
+def rd_raw(status_, **vals):
+    """An R&D Update record shaped like the API's: the submission status ({$status}) outside submissionFieldValues."""
+    rec = raw(**vals)
+    if status_ is not None:
+        rec["status"] = status_
+    return rec
+
+
 def status(fake, pc, **kw):
     return tc.call(crams.run_status, fake, pc, **kw)
 
@@ -115,6 +123,16 @@ def test_lab_scale_safety_rule_skips_a_record_whose_workflow_would_refire(world,
     code, out = status(fake, "P1")
     assert code == EXIT_OK and fake.edits(LAB_SCALE) == []
     assert f"skipped      Lab Scale LS1  -- Lab Scale workflow would re-fire ({why}); not written" in out
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_lab_scale_send_to_supply_is_always_skipped(world, monkeypatch, on):
+    """V5.1: branches if / if_6 recreate the Supply task on every edit; no fire-once flag, so the switch does not lift it."""
+    switches(monkeypatch, LABSCALE_FIRE_ONCE_LIVE=on)
+    fake = g2(world, send_to_su="Yes")
+    code, out = status(fake, "P1")
+    assert code == EXIT_OK and fake.edits(LAB_SCALE) == []
+    assert "skipped      Lab Scale LS1  -- Lab Scale workflow would re-fire (Send to Supply = Yes); not written" in out
 
 
 def test_lab_scale_fire_once_switch_lifts_the_safety_rule(world, monkeypatch):
@@ -208,33 +226,64 @@ def test_shipped_familiarization_list_is_empty_so_g2_is_full():
     assert crams.familiarization_drop() == frozenset()
 
 
-# ---------------------------------------------------------------- chemist change (ticket #4)
+# ---------------------------------------------------------------- chemist change (ticket #4, V5.1)
 def c0_0b(fake):
     return [c for c in fake.creates(CHECKLIST) if c["data"]["item_id"] == "C0-0b"]
 
 
-def test_chemist_change_creates_one_note_per_change(world):
+def chemist_world(world):
     fake = world(project("P1", "Lab Sample", sg_chemist_baseline=None))
     run(fake)
     enabled(fake, "P1")
+    return fake
+
+
+def set_chemist(fake, email):
+    fake.rec(PROJECT_TRACKER, "PT-P1")["submissionFieldValues"]["chemist_email"] = [email]
+
+
+def test_chemist_change_creates_one_note_then_the_baseline_follows(world):
+    fake = chemist_world(world)
     assert pt(fake, "P1")["sg_chemist_baseline"] == tc.A                 # baseline fills it once
     code, out = status(fake, "P1")
     assert code == EXIT_OK and c0_0b(fake) == []                         # no change: no Note
-    fake.rec(PROJECT_TRACKER, "PT-P1")["submissionFieldValues"]["chemist_email"] = [OTHER]
+    set_chemist(fake, OTHER)
     code, out = status(fake, "P1")
     [note] = c0_0b(fake)
     assert code == EXIT_OK and note["data"]["item_class"] == ["Note"]
-    assert f"Chemist changed from {tc.A} to {OTHER}" in note["data"]["acceptance_criterion"]
-    assert pt(fake, "P1")["sg_chemist_baseline"] == tc.A                 # never overwritten (addendum A)
+    assert note["data"]["item_title"] == f"Chemist changed from {tc.A} to {OTHER}"
+    assert note["data"]["idempotency_key"] == f"P1|G2|C0-0b|{tc.A.casefold()}>{OTHER}"
+    assert pt(fake, "P1")["sg_chemist_baseline"] == OTHER               # V5.1: follows after the Note
     status(fake, "P1")
     assert len(c0_0b(fake)) == 1                                         # re-run: no duplicate
+    set_chemist(fake, tc.A)                                              # changed back: a second Note, new key
+    status(fake, "P1")
+    assert [n["data"]["idempotency_key"] for n in c0_0b(fake)][1] == f"P1|G2|C0-0b|{OTHER}>{tc.A.casefold()}"
+    assert pt(fake, "P1")["sg_chemist_baseline"] == tc.A
+
+
+def test_chemist_dry_run_shows_the_baseline_move_and_writes_nothing(world):
+    fake = chemist_world(world)
+    set_chemist(fake, OTHER)
+    n = len(fake.writes())
+    code, out = status(fake, "P1", dry_run=True)
+    assert code == EXIT_OK and len(fake.writes()) == n
+    assert "would create Checklist item P1|G2|C0-0b|" in out and f"sg_chemist_baseline={OTHER}" in out
+
+
+def test_failed_chemist_note_keeps_the_baseline(world):
+    fake = chemist_world(world)
+    set_chemist(fake, OTHER)
+    fake.fail[("/submissions/create", CHECKLIST)] = "HTTP 500: down"
+    code, out = status(fake, "P1")
+    assert code == EXIT_ERRORS and pt(fake, "P1")["sg_chemist_baseline"] == tc.A   # next run tries again
 
 
 def test_chemist_note_waits_for_the_v2_field(world):
     fake = world(project("P1", "Lab Sample"))
     run(fake)
     enabled(fake, "P1")
-    fake.rec(PROJECT_TRACKER, "PT-P1")["submissionFieldValues"]["chemist_email"] = [OTHER]
+    set_chemist(fake, OTHER)
     code, out = status(fake, "P1")
     assert code == EXIT_OK and c0_0b(fake) == []
     assert "Project Tracker sg_chemist_baseline: not available yet" in out
@@ -381,41 +430,66 @@ def test_sourcing_is_listed_not_written_while_the_switch_is_off(world):
     assert "would update Sourcing Readiness SR1  -- sr_lines_pass=Lab 1/1" in out and "SOURCING_WRITES_LIVE off" in out
 
 
-# ---------------------------------------------------------------- backfill-flags (addendum D, E)
+# ---------------------------------------------------------------- backfill-flags (addendum D, E; V5.1)
+OLD1 = "COV908887-PRO965413-10cc5hmfd055a0000000/RMC_P440E01_(1).xlsx"          # old shape: no timestamp segment
+OLD2 = "COV908887-SUP679507-19ehgm0agndha0000000/Paper cost P440E00 (final).pdf"  # other app code, spaces
+# O459E7 (ZCC64374687), read 24 Dec: the API value, and the flags the v2 workflow wrote on 23 Dec (Clappia UI)
+ZCC_NORMS = "COV908887-PRO965413-1798015097901-464mda8dn5hi00000000/TEST_O459E7_RM_norms_v1.txt"
+ZCC_SIGN = "COV908887-PRO965413-1798015097901-5f0n9elbk3em00000000/SIG-20261223_172824a2m.jpeg"
+
+
 def rule(app, flag):
     return next(r for r in RULES[app] if r.flag == flag)
 
 
 def test_backfill_date_key_is_v_plus_iso():
     r = rule(LAB_SCALE, "rm_delivery_task")
-    assert key_for(r, raw(order_plac="05-01-2027")) == ("v2027-01-05", "")
-    assert key_for(r, raw(order_plac="2027-01-05")) == ("v2027-01-05", "")
-    assert key_for(r, raw(order_plac=None)) == (None, "")
+    assert key_for(r, raw(order_plac="05-01-2027")) == ("v2027-01-05", "", "")
+    assert key_for(r, raw(order_plac="2027-01-05")) == ("v2027-01-05", "", "")
+    assert key_for(r, raw(order_plac=None)) == (None, "", "")
 
 
-def test_backfill_file_and_two_file_keys():
-    assert key_for(rule(RD_UPDATE, "norms_sign_ref"), raw(norms_sign=REF1)) == ("v" + REF1, "")
+def test_backfill_keys_match_the_flags_the_v2_workflow_wrote_on_o459e7():
+    rec = {"submissionId": "ZCC64374687", "submissionFieldValues": {
+        "project_co": ["O459E7"], "rm_norms_f": [[ZCC_NORMS]], "norms_sign": [[ZCC_SIGN]],
+        "sg_norms_email_sent": [None], "norms_sign_ref": [None]}}
+    p = plan_record(RD_UPDATE, rec)
+    assert p.write["sg_norms_email_sent"] == \
+        "vCOV908887-PRO965413-1798015097901-464mda8dn5hi00000000/TEST_O459E7_RM_norms_v1.txt"
+    assert p.write["norms_sign_ref"] == \
+        "vCOV908887-PRO965413-1798015097901-5f0n9elbk3em00000000/SIG-20261223_172824a2m.jpeg"
+    assert p.shapes == {"sg_norms_email_sent": "new", "norms_sign_ref": "new"} and not p.old_shape
+
+
+def test_backfill_file_and_two_file_keys_and_shapes():
+    assert key_for(rule(RD_UPDATE, "norms_sign_ref"), raw(norms_sign=[[REF1]])) == ("v" + REF1, "", "new")
     two = rule(RD_UPDATE, "sg_goahead_sent")
-    assert key_for(two, raw(give_goahe="Yes", paper_cost=REF1, final_cost_2=REF2)) == ("v" + REF1 + REF2, "")
-    assert key_for(two, raw(give_goahe="Yes", paper_cost=REF1, final_cost_2=None)) == ("v" + REF1, "")
-    assert key_for(two, raw(give_goahe="No", paper_cost=REF1, final_cost_2=REF2)) == (None, "")
+    assert key_for(two, raw(give_goahe="Yes", paper_cost=[[REF1]], final_cost_2=[[REF2]])) == \
+        ("v" + REF1 + REF2, "", "new")
+    assert key_for(two, raw(give_goahe="Yes", paper_cost=[[OLD2]], final_cost_2=[[OLD1]])) == \
+        ("v" + OLD2 + OLD1, "", "old")                                   # old shape, other app, spaces, brackets
+    assert key_for(two, raw(give_goahe="Yes", paper_cost=[[REF1]], final_cost_2=[[OLD1]]))[2] == "old"
+    assert key_for(two, raw(give_goahe="Yes", paper_cost=REF1, final_cost_2=None)) == ("v" + REF1, "", "new")
+    assert key_for(two, raw(give_goahe="No", paper_cost=REF1, final_cost_2=REF2)) == (None, "", "")
 
 
-@pytest.mark.parametrize("val,why", [([REF1, REF2], "paper_cost holds 2 files"),
-                                     ("COV1-PRO965413-1-ab/x%20y.pdf", "paper_cost does not match the reference shape"),
-                                     ("report.pdf", "paper_cost does not match the reference shape")])
+@pytest.mark.parametrize("val,why", [([[REF1, REF2]], "paper_cost holds 2 files"),
+                                     ([[REF1], [REF2]], "paper_cost holds 2 files"),
+                                     ("COV1-PRO965413-1-ab/x%20y.pdf", "paper_cost has a percent-encoded name"),
+                                     ("report.pdf", "paper_cost does not match the reference shape"),
+                                     ("https://x/" + REF1, "paper_cost does not match the reference shape")])
 def test_backfill_unmatched_file_key_is_skipped_and_said(val, why):
     r = rule(RD_UPDATE, "sg_goahead_sent")
-    key, said = key_for(r, raw(give_goahe="Yes", paper_cost=val, final_cost_2=None))
+    key, said, _ = key_for(r, raw(give_goahe="Yes", paper_cost=val, final_cost_2=None))
     assert key is None and said.startswith(why)
-    if "shape" in why:
-        assert said.endswith(repr(val))                                  # the table shows the value it saw
+    if "files" not in why:
+        assert repr(val)[:40] in said                                    # the table shows the value it saw
 
 
 def test_backfill_missing_source_or_trigger_field_is_empty_not_skipped():
     two = rule(RD_UPDATE, "sg_goahead_sent")
-    assert key_for(two, raw(paper_cost=REF1)) == (None, "")              # no give_goahe on the record: not sent
-    assert key_for(two, raw(give_goahe="Yes", paper_cost=REF1)) == ("v" + REF1, "")   # no final_cost_2: adds ""
+    assert key_for(two, raw(paper_cost=REF1)) == (None, "", "")          # no give_goahe on the record: not sent
+    assert key_for(two, raw(give_goahe="Yes", paper_cost=REF1)) == ("v" + REF1, "", "new")   # no final_cost_2
     p = plan_record(RD_UPDATE, raw(project_co="P1", give_goahe="Yes", paper_cost=REF1, sg_goahead_sent=None))
     assert p.write == {"sg_goahead_sent": "v" + REF1} and p.skip == []
 
@@ -433,25 +507,65 @@ def test_backfill_flag_not_in_the_live_app_is_after_go_live():
     assert p.later == {"rm_delivery_key": "v2027-01-05"} and p.write == {}
 
 
-def test_backfill_pq_unknown_send_to_fields_are_skipped():
-    p = plan_record(PROJECT_QUERY, raw(project_co="P1", send_to_rd="Yes", sg_rd_sent=None, sg_process_sent=None,
-                                       sg_supp_sent=None, sg_pdb_created=None))
-    assert p.write == {"sg_rd_sent": "Yes", "sg_pdb_created": "Yes"}
-    assert "sg_process_sent (source field ID not known yet)" in p.skip
+def test_backfill_pq_send_to_flags():
+    p = plan_record(PROJECT_QUERY, raw(project_co="P1", send_to_rd="Yes", send_to_process="Yes", send_to_supp="No",
+                                       sg_rd_sent=None, sg_process_sent=None, sg_supp_sent=None, sg_pdb_created=None))
+    assert p.write == {"sg_rd_sent": "Yes", "sg_process_sent": "Yes", "sg_pdb_created": "Yes"} and p.skip == []
 
 
-@pytest.mark.parametrize("field", ["send_to_pd", "order_plac", "sg_enabled", "checkpoint_status"])
+def test_backfill_rmc_rejected_go_ahead_skips_the_whole_record():
+    p = plan_record(RD_UPDATE, rd_raw("RMC Rejected", project_co="P1", give_goahe="Yes", paper_cost=REF1,
+                                      rm_norms_f=REF2, sg_goahead_sent=None, sg_norms_email_sent=None))
+    assert p.skip_record == "go-ahead would re-fire (RMC Rejected)" and not p.write and not p.edited
+    q = plan_record(RD_UPDATE, rd_raw("RMC Rejected", project_co="P1", give_goahe="No", rm_norms_f=REF2,
+                                      sg_norms_email_sent=None))
+    assert q.write == {"sg_norms_email_sent": "v" + REF2}
+
+
+@pytest.mark.parametrize("app,st,vals,names", [
+    (RD_UPDATE, "RMC Approved", {}, ["approval_1"]),
+    (RD_UPDATE, "Draft", {"send_to_supply": "Yes", "task_for_s": "t"}, ["if_3/if_4"]),
+    (RD_UPDATE, "Draft", {"send_to_supply": "Yes", "task_for_s_1": "t"}, ["if_3/if_4"]),
+    (RD_UPDATE, "Draft", {"send_to_supply": "Yes"}, []),
+    (RD_UPDATE, "RMC Approval", {}, []),
+    (RD_UPDATE, "Draft", {"status": "RMC Approved"}, []),            # a form field named status is not {$status}
+    (RD_UPDATE, None, {}, ["approval_1"]),                           # status not readable: fail safe, interlocked
+    (LAB_SCALE, None, {"send_to_su": "Yes"}, ["if/if_6"]),
+    (LAB_SCALE, None, {"sample_dis_1": "2026-12-01"}, ["if_5"]),
+    (LAB_SCALE, None, {"send_to_su": "No"}, []),
+])
+def test_backfill_side_effect_branches(app, st, vals, names):
+    key = "project_co" if app == RD_UPDATE else "project_fo"
+    assert [b.name for b in plan_record(app, rd_raw(st, **{key: "P1"}, **vals)).branches] == names
+
+
+@pytest.mark.parametrize("rec,found", [
+    ({"status": "RMC Approved"}, ("RMC Approved", "status")),
+    ({"status": {"statusName": "RMC Approved"}}, ("RMC Approved", "status")),
+    ({"submissionStatus": {"name": "RMC Rejected"}}, ("RMC Rejected", "submissionStatus")),
+    ({"submissionMetaData": {"status": "Draft"}}, ("Draft", "submissionMetaData.status")),
+    ({"submissionFieldValues": {"$status": ["RMC Approval"]}}, ("RMC Approval", "submissionFieldValues.$status")),
+    ({"submissionFieldValues": {"status": ["RMC Approved"]}}, (None, "")),     # a form field, not the status
+    ({}, (None, "")),
+])
+def test_record_status_is_read_outside_the_form_fields(rec, found):
+    assert fields.record_status({"submissionId": "R1", **rec}) == found
+
+
+@pytest.mark.parametrize("field", ["send_to_pd", "order_plac", "sg_enabled", "checkpoint_status", "send_to_su"])
 def test_backfill_writer_refuses_trigger_and_other_fields(field):
     with pytest.raises(WriteRefused):
         GuardedWriter(None, "backfill").check("edit", LAB_SCALE, {field: "x"})
 
 
-def ls_world(n=3, allowed=("P1",)):
+def ls_world(n=3, **extra):
+    """n Lab Scale records LS1..LSn (P1..Pn) that each need rm_delivery_task; extra: {sid: {field: value}}."""
     fake = tc.LiveFake()
     for i in range(1, n + 1):
         fake.seed(LAB_SCALE, {"project_fo": f"P{i}", "order_plac": f"0{i}-01-2027", "rm_deliver": None,
                               "send_to_pd": None, "process_wr": None, "rmc_sheet": None, "pd_docs_sent": None,
-                              "rm_delivery_task": None, "rm_approval_sent": None}, f"LS{i}")
+                              "rm_delivery_task": None, "rm_approval_sent": None, **extra.get(f"LS{i}", {})},
+                  f"LS{i}")
     return fake
 
 
@@ -463,20 +577,22 @@ def bf(fake, allowlist, allowed=("P1",), **kw):
     return code, out.getvalue()
 
 
-def test_backfill_dry_run_one_row_per_record_reads_once(allowlist):
+def test_backfill_dry_run_one_row_per_record_both_scopes_one_read(allowlist):
     fake = ls_world()
     code, out = bf(fake, allowlist)
     assert code == EXIT_OK and fake.writes() == [] and len(fake.calls) == 1
     for i in (1, 2, 3):
         assert f"P{i}        LS{i}           would write: rm_delivery_task=v2027-01-0{i}" in out
-    assert "estimated API calls for --live: 5 now" in out                 # 1 read + 3 edits + 1 read-back
-    assert "note: 2 project(s) not on data/sg_allowlist.txt" in out
+    assert "  allow-listed: 1 record(s); 1 need flags" in out and "API calls for --live: 3 now" in out
+    assert "  all records: 3 record(s); 3 need flags" in out and "API calls for --live: 5 now" in out
 
 
-def test_backfill_live_over_max_calls_is_refused(allowlist):
+def test_backfill_live_over_max_calls_is_refused_per_scope(allowlist):
     fake = ls_world()
-    code, out = bf(fake, allowlist, live=True, max_calls=4)
-    assert code == EXIT_REFUSED and fake.writes() == [] and "exceed --max-calls 4" in out
+    code, out = bf(fake, allowlist, live=True, max_calls=4, all_records=True)
+    assert code == EXIT_REFUSED and fake.writes() == [] and "estimated 5 API calls exceed --max-calls 4" in out
+    code, out = bf(fake, allowlist, live=True, max_calls=4)                # allow-listed: 3 calls
+    assert code == EXIT_OK and len(fake.edits(LAB_SCALE)) == 1
 
 
 def test_backfill_live_writes_allow_listed_records_one_edit_each(allowlist):
@@ -486,6 +602,77 @@ def test_backfill_live_writes_allow_listed_records_one_edit_each(allowlist):
     assert code == EXIT_OK and e["submissionId"] == "LS1" and e["data"] == {"rm_delivery_task": "v2027-01-01"}
     code, out = bf(fake, allowlist, live=True)                           # re-run: already set, nothing written
     assert len(fake.edits(LAB_SCALE)) == 1 and "already set: rm_delivery_task" in out
+
+
+def test_backfill_all_records_writes_every_record(allowlist):
+    fake = ls_world()
+    code, out = bf(fake, allowlist, live=True, all_records=True)
+    assert code == EXIT_OK and [e["submissionId"] for e in fake.edits(LAB_SCALE)] == ["LS1", "LS2", "LS3"]
+
+
+def test_backfill_record_writes_only_that_record_even_off_the_allowlist(allowlist):
+    fake = ls_world()
+    code, out = bf(fake, allowlist, record="LS3")
+    assert code == EXIT_OK and fake.writes() == [] and "LS1" not in out and "LS3" in out
+    code, out = bf(fake, allowlist, live=True, record="LS3")
+    assert code == EXIT_OK and [e["submissionId"] for e in fake.edits(LAB_SCALE)] == ["LS3"]
+    code, out = bf(fake, allowlist, record="LS9")
+    assert code == EXIT_REFUSED and "record LS9 not found" in out
+
+
+def test_backfill_interlock_refuses_live_until_branches_off(allowlist):
+    fake = ls_world(LS1={"send_to_su": "Yes"}, LS2={"sample_dis_1": "2026-12-01"})
+    code, out = bf(fake, allowlist, live=True, all_records=True)
+    assert code == EXIT_REFUSED and fake.writes() == []
+    assert "Switch these steps off in the Clappia designer" in out and "if/if_6 (send_to_su = Yes" in out
+    assert "1 record(s)" in out and "if_5" not in out.split("refused:")[1]      # if_5 needs no --branches-off
+    assert "LS1           would write" not in out and "runs: if/if_6" in out
+    code, out = bf(fake, allowlist, live=True, all_records=True, branches_off=True)
+    assert code == EXIT_OK and len(fake.edits(LAB_SCALE)) == 3
+    assert fake.edits(LAB_SCALE)[0]["data"] == {"rm_delivery_task": "v2027-01-01"}   # nothing else written
+
+
+def test_backfill_if_5_alone_needs_no_branches_off(allowlist):
+    fake = ls_world(LS1={"sample_dis_1": "2026-12-01"})
+    code, out = bf(fake, allowlist, live=True)
+    assert code == EXIT_OK and len(fake.edits(LAB_SCALE)) == 1
+
+
+def rd_world(*recs):
+    """R&D records (sid, vals); vals["$st"] is the submission status, put outside submissionFieldValues."""
+    fake = tc.LiveFake()
+    for sid, vals in recs:
+        vals = dict(vals)
+        st = vals.pop("$st", "Draft")
+        fake.seed(RD_UPDATE, {"rm_norms_f": None, "sg_norms_email_sent": None, **vals}, sid)
+        fake.rec(RD_UPDATE, sid)["status"] = {"statusName": st}
+    return fake
+
+
+def test_backfill_counts_shapes_and_suggests_a_safe_old_shape_record(allowlist):
+    fake = rd_world(("R1", {"project_co": "P1", "rm_norms_f": [[OLD1]], "$st": "RMC Approved"}),
+                    ("R2", {"project_co": "P2", "rm_norms_f": [[OLD1]]}),
+                    ("R3", {"project_co": "P3", "rm_norms_f": [[REF1]]}))
+    code, out = bf(fake, allowlist, app="rd")
+    assert code == EXIT_OK
+    assert "    sg_norms_email_sent            1          2      0" in out
+    assert ("First live step: backfill-flags --app rd --record <one of the records below> --live, then one UI edit "
+            "on that record and check the workflow log shows no step fired, before --all-records --live.") in out
+    assert "  candidate: P2        R2            old-shape key: sg_norms_email_sent" in out
+    assert "candidate: P1" not in out and "candidate: P3" not in out       # R1 runs approval_1; R3 is new shape
+    assert "approval_1    1 / 1" in out                                 # R1 (P1) is allow-listed
+
+
+def test_backfill_no_safe_old_shape_record_is_said(allowlist):
+    fake = rd_world(("R1", {"project_co": "P1", "rm_norms_f": [[OLD1]], "$st": "RMC Approved"}))
+    code, out = bf(fake, allowlist, app="rd")
+    assert "no old-shape record runs none of the side-effect branches" in out
+
+
+def test_backfill_no_old_shape_no_footer(allowlist):
+    fake = rd_world(("R3", {"project_co": "P3", "rm_norms_f": [[REF1]]}))
+    code, out = bf(fake, allowlist, app="rd")
+    assert "First live step" not in out
 
 
 def test_backfill_unknown_app_is_refused(allowlist):
@@ -498,7 +685,12 @@ def test_backfill_cli_dispatch(allowlist, monkeypatch):
     seen = {}
     monkeypatch.setattr(backfill, "run_backfill", lambda app, **kw: seen.update(app=app, **kw) or 0)
     assert main(["backfill-flags", "--profile", "crams", "--app", "rd"]) == 0
-    assert seen["app"] == "rd" and seen["live"] is False and seen["max_calls"] == 300
+    assert seen == {"app": "rd", "live": False, "max_calls": 300, "all_records": False, "record": None,
+                    "branches_off": False}
+    assert main(["backfill-flags", "--profile", "crams", "--app", "rd", "--record", "R1", "--branches-off"]) == 0
+    assert seen["record"] == "R1" and seen["branches_off"] is True
+    with pytest.raises(SystemExit):
+        main(["backfill-flags", "--profile", "crams", "--app", "rd", "--record", "R1", "--all-records"])
     with pytest.raises(SystemExit):
         main(["backfill-flags", "--profile", "test", "--app", "rd"])     # crams only
 
@@ -523,3 +715,33 @@ def test_project_not_in_stage_gate_yet_is_info_baselined_without_items_is_an_err
     fake.rec(PROJECT_TRACKER, "PT-P2")["submissionFieldValues"]["sg_blockers"] = ["G1: baselined 16 Dec"]
     code, out = status(fake, "P2")
     assert code == EXIT_ERRORS and "no checklist items found; run baseline first" in out
+
+
+def test_backfill_rd_summary_status_breakdown_and_multi_file_list(allowlist):
+    fake = rd_world(("R1", {"project_co": "P1", "rm_norms_f": [[REF1]], "$st": "RMC Approved"}),
+                    ("R2", {"project_co": "P2", "rm_norms_f": [[REF1]], "$st": "RMC Approved"}),
+                    ("R3", {"project_co": "P3", "rm_norms_f": [[REF1]], "$st": "Draft"}),
+                    ("R4", {"project_co": "P4", "rm_norms_f": [[REF1, REF2]]}))
+    code, out = bf(fake, allowlist, app="rd")
+    assert code == EXIT_OK and len(fake.calls) == 1
+    assert "submission status ({$status}) read from: status" in out
+    assert "submission status of records that get flags (all records): RMC Approved 2, Draft 1" in out
+    assert "approval_1    1 / 2" in out
+    assert "  skipped: more than one file (1 flag(s))" in out
+    assert "    sg_norms_email_sent    P4        R4            2" in out
+
+
+def test_backfill_status_not_found_is_said_and_interlocked(allowlist):
+    fake = tc.LiveFake()
+    fake.seed(RD_UPDATE, {"project_co": "P1", "rm_norms_f": [[REF1]], "sg_norms_email_sent": None}, "R1")
+    code, out = bf(fake, allowlist, app="rd")
+    assert "read from: NOT FOUND" in out and "WARNING: no record carries a submission status" in out
+    assert "top-level keys of R1: submissionFieldValues, submissionId" in out
+    code, out = bf(fake, allowlist, app="rd", live=True)
+    assert code == EXIT_REFUSED and "approval_1" in out and fake.writes() == []
+
+
+def test_backfill_footer_lists_at_most_three_candidates(allowlist):
+    fake = rd_world(*[(f"R{i}", {"project_co": f"P{i}", "rm_norms_f": [[OLD1]]}) for i in range(1, 6)])
+    code, out = bf(fake, allowlist, app="rd")
+    assert [ln.split()[2] for ln in out.splitlines() if ln.startswith("  candidate:")] == ["R1", "R2", "R3"]

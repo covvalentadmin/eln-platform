@@ -114,6 +114,13 @@ def main(argv=None) -> int:
     bf.add_argument("--max-calls", type=int, default=300, metavar="N",
                     help="--live is refused when the estimated API calls exceed N (default 300)")
     bf.add_argument("--live", action="store_true", help="Write to Clappia (only after the app's v2 is live)")
+    scope = bf.add_mutually_exclusive_group()
+    scope.add_argument("--all-records", action="store_true",
+                       help="--live writes every record (default: allow-listed projects only)")
+    scope.add_argument("--record", metavar="SUBMISSION_ID", help="back-fill only this record")
+    bf.add_argument("--branches-off", action="store_true",
+                    help="confirm the side-effect edit branches are switched off in the Clappia designer (needed for "
+                         "--live when a record in scope would run one); changes nothing else")
     for sp in (ij, st, og, sf, cf, bl, bf):
         sp.add_argument("--profile", choices=PROFILES, default=DEFAULT_PROFILE,
                         help="App set: test = SG-TEST apps (default), crams = live CRAMS apps")
@@ -153,7 +160,8 @@ def dispatch(a, crams: bool) -> int:
                 return run_baseline(live=a.live, codes_file=a.codes)
             if a.cmd == "backfill-flags":
                 from stagegate.backfill import run_backfill
-                return run_backfill(a.app, live=a.live, max_calls=a.max_calls)
+                return run_backfill(a.app, live=a.live, max_calls=a.max_calls, all_records=a.all_records,
+                                    record=a.record, branches_off=a.branches_off)
             if a.cmd == "inject":
                 return cr.run_inject(a.project, dry_run=a.dry_run, allow_live=a.allow_live)
             if a.cmd == "status" and a.all:
