@@ -6,6 +6,8 @@ Pure functions over raw Clappia records (lists per field, [null] = empty). Each 
   closed None   no decision from the source: manual (no source, "source not built yet", or a v2 field not
                 available yet). Critical items are never closed by a source: evidence only, the approver decides.
 A v2 field not available yet (fields.available) is logged once (fields.RUN) and makes the rule manual, never an error.
+V5.2: Checklist evidence_url takes only a link (Validation = Url), so each Closure carries `url`, the Clappia link of
+its source record; the evidence text is shown in the status output only.
 """
 from __future__ import annotations
 
@@ -14,8 +16,10 @@ from typing import Optional
 
 from stagegate import fields
 from stagegate.fields import available, iso_date, parse_date
-from stagegate.profiles import (P2_UPLOADS, PD_FIELDS, PILOT_YIELD, PT_PILOT_BUDGET, PT_SAMPLE_BUDGET, RD_NORMS_DATE,
-                                RD_NORMS_STATUS, SR_COA, SR_QC, SR_STAGE, SR_STAGES, SR_SUMMARY, value)
+from stagegate.profiles import (EM_NOT_CAPTURED, GATE2_FIELDS, P2_UPLOADS, PD_FIELDS, PILOT, PILOT_COA, PILOT_RECOVERY,
+                                PILOT_YIELD, PROCESS_DESIGN, PROJECT_TRACKER, PT_PILOT_BUDGET, PT_SAMPLE_BUDGET,
+                                RD_NORMS_DATE, RD_NORMS_STATUS, RD_UPDATE, SOURCING, SR_COA, SR_COA_PASS, SR_QC,
+                                SR_STAGE, SR_STAGES, SR_SUMMARY, record_url, value)
 
 NOT_BUILT = "source not built yet"
 APPROVED_NORMS = "Approved"
@@ -26,6 +30,7 @@ class Closure:
     closed: Optional[bool]
     evidence: str
     ready: bool = False    # Critical items: the source shows it ready for the approver (evidence is then written)
+    url: str = ""          # V5.2: the source record's Clappia link, the only value written to evidence_url
 
     @property
     def manual(self) -> bool:
@@ -61,6 +66,22 @@ def _missing(label: str, rec: Optional[dict], names, out) -> list:
     return gone
 
 
+def _url(app: str, rec: Optional[dict]) -> str:
+    return record_url(app, (rec or {}).get("submissionId", ""))
+
+
+def _num(x) -> Optional[float]:
+    try:
+        return float(str(x).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _short(text: str, n: int = 80) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
 def one(records: list, label: str):
     """(record, problem): exactly one record expected."""
     if len(records) == 1:
@@ -89,7 +110,7 @@ def g1_09(pt: dict, rd: list, out=None) -> Closure:
     d = _date(pt, sign_date)
     ev = (f"{norms}; budget_sample_file {'present' if has_budget else 'missing'}; "
           f"pm_sign_sample {('signed' + (' ' + d if d else '')) if has_sign else 'missing'}")
-    return Closure(bool(approved) and has_budget and has_sign, ev)
+    return Closure(bool(approved) and has_budget and has_sign, ev, url=_url(RD_UPDATE, approved[0] if approved else None))
 
 
 # ---------------------------------------------------------------- Sourcing Readiness (addendum A)
@@ -108,17 +129,20 @@ def sourcing(rec: dict, out=None) -> Optional[Sourcing]:
     if _missing("Sourcing Readiness", rec, (SR_STAGE, SR_COA, SR_QC), out):
         return None
     stages, coa, qc = (_lines(_raw(rec, f)) for f in (SR_STAGE, SR_COA, SR_QC))
-    counts = {key: [0, 0] for key, _, _ in SR_STAGES}       # key -> [passed, lines]
+    counts = {key: [0, 0] for key, _, _ in SR_STAGES}       # option -> [passed, lines]
+    unknown = 0
     for n, st in enumerate(stages):
         if not st:
             continue
-        key = next((k for k, _, _ in SR_STAGES if str(st).strip().casefold().startswith(k)), None)
-        if key is None:
+        key = str(st).strip()                               # V5.2: the dropdown options, matched exactly
+        if key not in counts:
+            unknown += 1
             continue
-        passed = (n < len(coa) and str(coa[n] or "").strip() == "Pass") and (n < len(qc) and bool(qc[n]))
+        passed = (n < len(coa) and str(coa[n] or "").strip() == SR_COA_PASS) and (n < len(qc) and bool(qc[n]))
         counts[key][1] += 1
         counts[key][0] += 1 if passed else 0
-    summary = " · ".join(f"{name} {counts[k][0]}/{counts[k][1]}" for k, name, _ in SR_STAGES if counts[k][1])
+    summary = " · ".join([f"{name} {counts[k][0]}/{counts[k][1]}" for k, name, _ in SR_STAGES if counts[k][1]]
+                         + ([f"unknown stage {unknown}"] if unknown else []))
     ready = {f: "Yes" if counts[k][1] and counts[k][0] == counts[k][1] else "No" for k, _, f in SR_STAGES}
     return Sourcing(summary or "no RM lines", ready)
 
@@ -132,6 +156,7 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
     """item_id -> Closure for the G3 items with a source. P-1 and P-10 have none (manual: not in the result)."""
     res = {}
     rec, prob = one(pd, "Process Design")
+    pd_url = _url(PROCESS_DESIGN, rec)
 
     def pd_rule(item, names, closed_fn, text_fn):
         if any(_pd(n) is None for n in names):
@@ -144,15 +169,17 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
         if _missing("Process Design", rec, ids, out):
             res[item] = Closure(None, NOT_BUILT)
             return
-        res[item] = Closure(closed_fn(), text_fn())
+        res[item] = Closure(closed_fn(), text_fn(), url=pd_url)
 
     # P-2: the five §3 uploads (list which are present)
     pd_rule("P-2", P2_UPLOADS, lambda: all(_txt(rec, _pd(n)) for n in P2_UPLOADS),
             lambda: "present: " + (", ".join(n for n in P2_UPLOADS if _txt(rec, _pd(n))) or "none")
             + "; missing: " + (", ".join(n for n in P2_UPLOADS if not _txt(rec, _pd(n))) or "none"))
-    # P-3: Final RM norms to Supply result (B8); P-5: open review entries (B7)
+    # P-3: Final RM norms to Supply result (B8, manual). P-5: manual; the review fields are shown in status only.
     pd_rule("P-3", ("norms_result",), lambda: None, lambda: "")
-    pd_rule("P-5", ("open_review_entries",), lambda: None, lambda: "")
+    pd_rule("P-5", ("pdr_review_rounds", "pdr_open_comments"), lambda: None,
+            lambda: (f"pdr_review_rounds {_txt(rec, 'pdr_review_rounds') or 'empty'}; pdr_open_comments "
+                     + (repr(_short(_txt(rec, 'pdr_open_comments'))) if _txt(rec, "pdr_open_comments") else "empty")))
     # P-4 (Critical): pdr_status = Approved; the PDR signatures are listed
     pd_rule("P-4", ("pdr_status", "pdr_approved_date", "pdr_rd_sign", "pdr_pe_sign"),
             lambda: _txt(rec, "pdr_status") == "Approved",
@@ -164,20 +191,18 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
     pd_rule("P-6", ("pfd_ack_sign", "pfd_ack_date"), lambda: bool(_txt(rec, "pfd_ack_sign")),
             lambda: ("pfd_ack_sign signed" + (f" {_date(rec, 'pfd_ack_date')}" if _date(rec, "pfd_ack_date") else ""))
             if _txt(rec, "pfd_ack_sign") else "pfd_ack_sign missing")
-    # GATE-2 (Critical): the tech-transfer signatures once they exist; until then which reports are filled
-    tt = ("tt_sign_pd", "tt_sign_rd", "tt_sign_em")
-    if all(_pd(n) for n in tt):
-        pd_rule("GATE-2", tt, lambda: all(_txt(rec, _pd(n)) for n in tt),
-                lambda: "; ".join(f"{_pd(n)} {'signed' if _txt(rec, _pd(n)) else 'missing'}" for n in tt))
-    else:
-        pd_rule("GATE-2", ("tech_trans_1", "closure_re"),
-                lambda: bool(_txt(rec, "tech_trans_1")) and bool(_txt(rec, "closure_re")),
-                lambda: (f"tech_trans_1 (Tech transfer report) {'filled' if _txt(rec, 'tech_trans_1') else 'empty'}"
-                         f"; closure_re (Closure Report) {'filled' if _txt(rec, 'closure_re') else 'empty'}"))
+    # GATE-2 (Critical): the two reports and the PE / R&D close signatures; no EM signature field exists
+    gate2_text = {"tech_trans_1": "Tech transfer report", "closure_re": "Closure Report",
+                  "close_pe_sign": "PE sign-off", "close_rd_sign": "R&D sign-off"}
+    pd_rule("GATE-2", GATE2_FIELDS, lambda: all(_txt(rec, _pd(n)) for n in GATE2_FIELDS),
+            lambda: "; ".join(f"{n} ({gate2_text[n]}) "
+                              + (("signed" if n.endswith("_sign") else "filled") if _txt(rec, _pd(n))
+                                 else ("missing" if n.endswith("_sign") else "empty")) for n in GATE2_FIELDS)
+            + f"; {EM_NOT_CAPTURED}")
     for item in ("P-4", "GATE-2"):     # Critical: evidence only, the approver decides
         c = res.get(item)
         if c and c.closed is not None:
-            res[item] = Closure(None, c.evidence, ready=bool(c.closed))
+            res[item] = Closure(None, c.evidence, ready=bool(c.closed), url=c.url)
 
     # P-7: pilot budget file + PM signature on Project Tracker
     budget, sign, sign_date = PT_PILOT_BUDGET
@@ -187,7 +212,8 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
         d = _date(pt, sign_date)
         res["P-7"] = Closure(bool(_txt(pt, budget)) and bool(_txt(pt, sign)),
                              f"budget_pilot_file {'present' if _txt(pt, budget) else 'missing'}; pm_sign_pilot "
-                             + (("signed" + (f" {d}" if d else "")) if _txt(pt, sign) else "missing"))
+                             + (("signed" + (f" {d}" if d else "")) if _txt(pt, sign) else "missing"),
+                             url=_url(PROJECT_TRACKER, pt))
 
     # P-8: the project's Sourcing Readiness record, pilot lines all passed (computed from the lines)
     srec, sprob = one(sr, "Sourcing Readiness")
@@ -197,25 +223,32 @@ def g3_evidence(pt: dict, pd: list, sr: list, pilot: list, out=None) -> dict:
         s = sourcing(srec, out)
         res["P-8"] = (Closure(None, NOT_BUILT) if s is None
                       else Closure(s.ready["sr_ready_pilot"] == "Yes", f"sr_lines_pass {s.summary}; "
-                                   f"sr_ready_pilot {s.ready['sr_ready_pilot']}"))
+                                   f"sr_ready_pilot {s.ready['sr_ready_pilot']}", url=_url(SOURCING, srec)))
 
-    # P-9 (Critical): batch yields from 4. Pilot; evidence only, fewer than 3 batches flagged
-    if pilot and _missing("Pilot", pilot[0], (PILOT_YIELD,), out):
+    # P-9 (Critical): the repeating batch rows of 4. Pilot (batch_yield, batch_recovery, batch_coa) over all the
+    # project's Pilot records; evidence only, fewer than 3 batches flagged. The link: the first record with batch rows.
+    if pilot and _missing("Pilot", pilot[0], (PILOT_YIELD, PILOT_RECOVERY, PILOT_COA), out):
         res["P-9"] = Closure(None, NOT_BUILT)
     else:
-        ys = []
+        n, ys, rs, coa, first = 0, [], [], 0, None
         for r in pilot:
-            for x in _lines(_raw(r, PILOT_YIELD)):
-                try:
-                    ys.append(float(x))
-                except (TypeError, ValueError):
-                    pass
-        if not ys:
-            ev = "no pilot batch yields recorded" + ("" if pilot else " (no Pilot record)")
+            y_, r_, c_ = (_lines(_raw(r, f)) for f in (PILOT_YIELD, PILOT_RECOVERY, PILOT_COA))
+            rows = max(len(y_), len(r_), len(c_))
+            rows = sum(1 for i in range(rows) if any(i < len(col) and col[i] is not None for col in (y_, r_, c_)))
+            if rows and first is None:
+                first = r
+            n += rows
+            ys += [v for v in map(_num, y_) if v is not None]
+            rs += [v for v in map(_num, r_) if v is not None]
+            coa += sum(1 for x in c_ if x not in (None, "") and str(x).strip())
+        if not n:
+            ev = "no pilot batches recorded" + ("" if pilot else " (no Pilot record)")
         else:
-            lo, hi = min(ys), max(ys)
-            ev = f"{len(ys)} batch(es), yield {lo:g}-{hi:g}, spread {hi - lo:g}"
-        if len(ys) < 3:
+            ev = f"{n} batch(es)"
+            ev += f", yield {min(ys):g}-{max(ys):g} (spread {max(ys) - min(ys):g})" if ys else ", no yields"
+            ev += f", recovery {min(rs):g}-{max(rs):g}" if rs else ", no recoveries"
+            ev += f", CoA {coa}/{n} present"
+        if n < 3:
             ev += "; FEWER THAN 3 BATCHES"
-        res["P-9"] = Closure(None, ev, ready=len(ys) >= 3)
+        res["P-9"] = Closure(None, ev, ready=n >= 3, url=_url(PILOT, first))
     return res
