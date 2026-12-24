@@ -123,19 +123,23 @@ LS_REFIRE = (("send_to_pd", "Yes"), ("order_plac", None), ("rm_deliver", None)) 
 LS_SEND_TO_SUPPLY = "send_to_su"
 
 # ---------------------------------------------------------------- V5 read-only evidence sources
-# Process Design (QPG427984): every field the script reads, in one map. None = no field ID yet: the item stays
-# manual and the dry run says "source not built yet" (P-3 waits for ELN build B8, P-5 for B7).
+# Process Design (QPG427984) v2: every field the script reads, in one map (V5.2: field IDs read in the designer on
+# 24 Dec). None = no field ID yet: the item stays manual and the dry run says "source not built yet" (P-3 waits for
+# ELN build B8). P-5 is manual: pdr_open_comments (free text) and pdr_review_rounds (text) are shown in status only.
 PD_FIELDS = {
-    "pdr_status": "pdr_status", "pdr_approved_date": "pdr_approved_date",        # P-4 (Approved)
+    "pdr_status": "pdr_status", "pdr_approved_date": "pdr_approved_date",        # P-4: "Draft"/"In review"/"Approved"
     "pdr_rd_sign": "pdr_rd_sign", "pdr_pe_sign": "pdr_pe_sign",                 # P-4 evidence: R&D, Process Eng.
     "pfd_ack_sign": "pfd_ack_sign", "pfd_ack_date": "pfd_ack_date",             # P-6
     "pd_opt_report": "pd_opt_report", "pd_stability": "pd_stability", "pd_dsc_rc": "pd_dsc_rc",   # P-2
     "pd_mass_balance": "pd_mass_balance", "pd_solvent_rec": "pd_solvent_rec",
-    "tech_trans_1": "tech_trans_1", "closure_re": "closure_re",                 # GATE-2 evidence until the signatures
+    "pdr_open_comments": "pdr_open_comments", "pdr_review_rounds": "pdr_review_rounds",          # P-5 (shown only)
+    "tech_trans_1": "tech_trans_1", "closure_re": "closure_re",                 # GATE-2 files
+    "close_pe_sign": "close_pe_sign", "close_rd_sign": "close_rd_sign",         # GATE-2 signatures (no EM field)
     "norms_result": None,                                                       # P-3 (B8)
-    "open_review_entries": None,                                                # P-5 (B7)
-    "tt_sign_pd": None, "tt_sign_rd": None, "tt_sign_em": None,                 # GATE-2 tech-transfer signatures
 }
+PD_STATUSES = ("Draft", "In review", "Approved")
+GATE2_FIELDS = ("tech_trans_1", "closure_re", "close_pe_sign", "close_rd_sign")
+EM_NOT_CAPTURED = "EM sign-off not captured in Clappia"
 P2_UPLOADS = ("pd_opt_report", "pd_stability", "pd_dsc_rc", "pd_mass_balance", "pd_solvent_rec")
 # 2. R&D Update (G1-09) and Project Tracker (G1-09, P-7)
 RD_NORMS_STATUS, RD_NORMS_DATE, RD_STATUS = "norms_status", "norms_sign_date", "status"
@@ -144,9 +148,25 @@ PT_SAMPLE_BUDGET = ("budget_sample_file", "pm_sign_sample", "pm_sign_sample_date
 PT_PILOT_BUDGET = ("budget_pilot_file", "pm_sign_pilot", "pm_sign_pilot_date")
 # Sourcing Readiness: repeating RM lines (parallel lists) and the summary the script writes (addendum A)
 SR_STAGE, SR_COA, SR_QC = "rm_stage", "rm_coa_status", "rm_qc_sign"
-SR_STAGES = (("lab", "Lab", "sr_ready_lab"), ("pilot", "Pilot", "sr_ready_pilot"), ("comm", "Comm", "sr_ready_comm"))
+# V5.2: rm_stage options matched exactly (option, summary label, ready field); rm_coa_status "Pending"/"Pass"/"Fail";
+# rm_qc_sign a signature; sr_ready_* dropdowns "No"/"Yes"; sr_lines_pass text.
+SR_STAGES = (("Lab sample", "Lab", "sr_ready_lab"), ("Pilot", "Pilot", "sr_ready_pilot"),
+             ("Commercial", "Comm", "sr_ready_comm"))
+SR_COA_PASS = "Pass"
 SR_SUMMARY = "sr_lines_pass"
-PILOT_YIELD = "batch_yield"                                                     # 4. Pilot repeating (P-9)
+PILOT_YIELD, PILOT_RECOVERY, PILOT_COA = "batch_yield", "batch_recovery", "batch_coa"   # 4. Pilot repeating (P-9)
+# V5.2: Checklist evidence_url is a text field with Validation = Url: only the Clappia link of the source record.
+CLAPPIA_BASE = "https://covvalent.clappia.com"
+
+
+def record_url(app: str, submission_id: str) -> str:
+    """The Clappia link of a record, the only value written to Checklist evidence_url ("" without an id)."""
+    return f"{CLAPPIA_BASE}/app/{app}/submissions/{submission_id}" if app and submission_id else ""
+
+
+# V5.2: the live Checklist edit workflow emails Finance once on AND(item_id = "L-7", ticked = "Yes",
+# finance_sent = ""). The engine never ticks these items (evidence only).
+NEVER_TICK = frozenset({"L-7"})
 
 # ---------------------------------------------------------------- write allowlists (hard-coded)
 CHECKLIST_FIELDS = frozenset({
@@ -191,7 +211,7 @@ V2_FIELDS = {
     "Project Query": frozenset({PQ_DEV_FAM}) | BACKFILL_FLAGS[PROJECT_QUERY],
     "Sourcing Readiness": frozenset({SR_STAGE, SR_COA, SR_QC}) | SR_WRITES,
     "Process Design": frozenset(f for f in PD_FIELDS.values() if f),
-    "Pilot": frozenset({PILOT_YIELD}) | BACKFILL_FLAGS[PILOT],
+    "Pilot": frozenset({PILOT_YIELD, PILOT_RECOVERY, PILOT_COA}) | BACKFILL_FLAGS[PILOT],
 }
 SEED_PT_WRITES = frozenset(PT_ROLE_FIELDS + PT_CHARTER_FIELDS + PT_RISK_FIELDS)
 SEED_LS_CREATE = frozenset({"get_data_f_1", "sg_enabled"})
@@ -258,7 +278,9 @@ class WriteRefused(RuntimeError):
 
 
 def write_problems(mode: str, op: str, app: str, fields) -> list:
-    """Why (mode, op, app, fields) is not allowed; empty list: allowed."""
+    """Why (mode, op, app, fields) is not allowed; empty list: allowed. With a dict (the payload) the values are
+    checked too (V5.2): Checklist evidence_url only as an https:// link, and L-7 is never ticked."""
+    data = fields if isinstance(fields, dict) else {}
     fields = set(fields)
     label = APP_LABELS.get(app, app)
     allowed = ALLOWED.get((mode, op, app))
@@ -279,6 +301,11 @@ def write_problems(mode: str, op: str, app: str, fields) -> list:
     sends = sorted(f for f in fields if f.startswith(NEVER_PREFIXES))
     if sends:
         probs.append(f"Send to / Send for field(s) {sends} are never written")
+    if app == CHECKLIST and "evidence_url" in data and not value(data["evidence_url"]).strip().startswith("https://"):
+        probs.append("Checklist evidence_url takes only a link (Validation = Url): "
+                     f"{value(data['evidence_url'])[:60]!r} is not https://")
+    if app == CHECKLIST and "ticked" in data and value(data.get("item_id")).strip() in NEVER_TICK:
+        probs.append(f"Checklist {value(data.get('item_id')).strip()} is never ticked by the script (Finance email)")
     return probs
 
 

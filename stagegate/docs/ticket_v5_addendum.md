@@ -63,3 +63,24 @@ Caution: these edits trigger the live edit workflows. Run the backfill only AFTE
 | E6 | All stage-gate writes in Project Query and R&D Update happen in one combined step per flow (no lost writes). Process Design and Project Tracker write each pair in one step | Nothing; reads are unchanged |
 | E7 | A v2 test save also makes the live edit workflow run once on the same record (Clappia re-runs on the workflow's own edit). Until go-live, never test Project Query, Lab Scale or 4. Pilot triggers on v2 | Nothing; operational note |
 | E8 | Backfill sizing (24 Dec, Workflow Manual 14.9): R&D Update 252 of 259 records need flags (240 norms file, 197 go-ahead, 10 process, 1 review); Lab Scale 4 (Send to PD = Yes); Project Query 161 sends + 420 `sg_pdb_created` (optional: live already fires these on every save); 4. Pilot 0 | `backfill-flags` takes `--app rd|labscale|pq|pilot`; one edit per record carrying all its flags; dry run prints the call count before any write; refuses `--live` when the estimated calls exceed a `--max-calls` value (default 300) |
+
+## V5.2 (24 Dec) – field facts from the Clappia designer
+
+- **Checklist `evidence_url`** is single-line text with Validation = Url: only the source record's Clappia link
+  (`https://covvalent.clappia.com/app/<APP_ID>/submissions/<submissionId>`) is written; summaries go to the status
+  output only.
+- **Checklist edit workflow (live)** fires on AND(item_id = "L-7", ticked = "Yes", finance_sent = "") and emails
+  Finance once: the script never ticks L-7. `CHECKLIST_EDITS_LIVE` stays false until go-live. "Must close before" now
+  has "Before pilot start".
+- **Process Design (QPG427984):** P-4 `pdr_status` "Draft" / "In review" / "Approved" (+ pdr_rd_sign, pdr_pe_sign,
+  pdr_approved_date); P-5 manual (pdr_open_comments free text, pdr_review_rounds text count; shown only); P-3 manual
+  (B8); GATE-2 tech_trans_1, closure_re (files), close_pe_sign, close_rd_sign (signatures), no EM signature field
+  ("EM sign-off not captured in Clappia"); P-2 and P-6 unchanged.
+- **Sourcing Readiness (CVB534684):** rm_stage "Lab sample" / "Pilot" / "Commercial" (exact); rm_coa_status
+  "Pending" / "Pass" / "Fail"; rm_qc_sign signature; sr_ready_lab / sr_ready_pilot / sr_ready_comm "No" / "Yes";
+  sr_lines_pass text.
+- **4. Pilot (LAB467963):** repeating batch_yield, batch_recovery, batch_coa feed the P-9 summary.
+- **Project Tracker:** dev_type "Development" / "Familiarization"; sg_g3_ready "No" / "Yes"; sg_chemist_baseline text.
+- **Backfill multi-file keys:** "v" + the inner strings joined with "||". Confirmed 24 Dec on R&D v2 (record
+  ZCC64374687); "," and "&" inside a file name stay as they are. Counted as "multi-file"; the dry-run footer names a
+  multi-file live-check candidate for the go-live check.

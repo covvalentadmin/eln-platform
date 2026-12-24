@@ -367,14 +367,15 @@ def pd_rec(**v):
     base = {"project_fo_1": "P1", **{f: None for f in ("pdr_status", "pdr_approved_date", "pdr_rd_sign", "pdr_pe_sign",
                                                        "pfd_ack_sign", "pfd_ack_date", "pd_opt_report", "pd_stability",
                                                        "pd_dsc_rc", "pd_mass_balance", "pd_solvent_rec",
-                                                       "tech_trans_1", "closure_re")}}
+                                                       "tech_trans_1", "closure_re", "close_pe_sign",
+                                                       "close_rd_sign", "pdr_open_comments", "pdr_review_rounds")}}
     return raw(**{**base, **v})
 
 
 def test_g3_evidence_rules():
     pd_ = [pd_rec(pdr_status="Approved", pdr_rd_sign="a.png", pfd_ack_sign="b.png", pfd_ack_date="20-12-2026",
                   pd_opt_report=REF1, tech_trans_1=REF1)]
-    pilot = [raw(batch_yield=["81.5", "83", "80"])]
+    pilot = [raw(batch_yield=["81.5", "83", "80"], batch_recovery=["90", "92", None], batch_coa=["c1", None, "c3"])]
     r = evidence.g3_evidence(raw(budget_pilot_file=None, pm_sign_pilot=None, pm_sign_pilot_date=None), pd_, [], pilot,
                              io.StringIO())
     assert r["P-2"].closed is False and "present: pd_opt_report" in r["P-2"].evidence
@@ -384,16 +385,17 @@ def test_g3_evidence_rules():
     assert r["P-6"].closed is True and r["P-6"].evidence == "pfd_ack_sign signed 2026-12-20"
     assert r["GATE-2"].manual and not r["GATE-2"].ready and "closure_re (Closure Report) empty" in r["GATE-2"].evidence
     assert r["P-7"].closed is False and r["P-8"].closed is False
-    assert r["P-9"].ready and r["P-9"].evidence == "3 batch(es), yield 80-83, spread 3"
+    assert "EM sign-off not captured in Clappia" in r["GATE-2"].evidence
+    assert r["P-9"].ready and r["P-9"].evidence == "3 batch(es), yield 80-83 (spread 3), recovery 90-92, CoA 2/3 present"
 
 
 def test_p9_flags_fewer_than_three_batches():
-    r = evidence.g3_evidence(raw(), [], [], [raw(batch_yield=["80", "82"])], io.StringIO())
+    r = evidence.g3_evidence(raw(), [], [], [raw(batch_yield=["80", "82"], batch_recovery=[None, None], batch_coa=[None, None])], io.StringIO())
     assert not r["P-9"].ready and r["P-9"].evidence.endswith("FEWER THAN 3 BATCHES")
 
 
 def test_sourcing_summary_per_stage():
-    rec = raw(rm_stage=["Lab", "Lab", "Pilot", "Pilot", None], rm_coa_status=["Pass", "Pass", "Pass", "Fail", None],
+    rec = raw(rm_stage=["Lab sample", "Lab sample", "Pilot", "Pilot", None], rm_coa_status=["Pass", "Pass", "Pass", "Fail", None],
               rm_qc_sign=["q1", "q2", None, "q4", None])
     s = evidence.sourcing(rec)
     assert s.summary == "Lab 2/2 · Pilot 0/2"
@@ -415,14 +417,15 @@ def test_checklist_edits_with_the_switch_on_write_evidence_and_tick(world, monke
     fake.seed(PROCESS_DESIGN, pd_rec(pfd_ack_sign="b.png")["submissionFieldValues"], "PD1")
     code, out = status(fake, "P1")
     [e] = fake.edits(CHECKLIST)
-    assert code == EXIT_OK and e["data"] == {"evidence_url": "pfd_ack_sign signed", "ticked": ["Yes"]}
+    assert code == EXIT_OK and e["data"] == {"evidence_url": f"https://covvalent.clappia.com/app/{PROCESS_DESIGN}"
+                                                              "/submissions/PD1", "ticked": ["Yes"]}
     status(fake, "P1")
     assert len(fake.edits(CHECKLIST)) == 1                               # never written twice
 
 
 def test_sourcing_is_listed_not_written_while_the_switch_is_off(world):
     fake = g2(world)
-    fake.seed(SOURCING, {"project_fo": "P1", "rm_stage": "Lab", "rm_coa_status": "Pass", "rm_qc_sign": "q",
+    fake.seed(SOURCING, {"project_fo": "P1", "rm_stage": "Lab sample", "rm_coa_status": "Pass", "rm_qc_sign": "q",
                          "sr_lines_pass": None, "sr_ready_lab": None, "sr_ready_pilot": None, "sr_ready_comm": None},
               "SR1")
     code, out = status(fake, "P1")
@@ -473,17 +476,14 @@ def test_backfill_file_and_two_file_keys_and_shapes():
     assert key_for(two, raw(give_goahe="No", paper_cost=REF1, final_cost_2=REF2)) == (None, "", "")
 
 
-@pytest.mark.parametrize("val,why", [([[REF1, REF2]], "paper_cost holds 2 files"),
-                                     ([[REF1], [REF2]], "paper_cost holds 2 files"),
-                                     ("COV1-PRO965413-1-ab/x%20y.pdf", "paper_cost has a percent-encoded name"),
+@pytest.mark.parametrize("val,why", [("COV1-PRO965413-1-ab/x%20y.pdf", "paper_cost has a percent-encoded name"),
                                      ("report.pdf", "paper_cost does not match the reference shape"),
                                      ("https://x/" + REF1, "paper_cost does not match the reference shape")])
 def test_backfill_unmatched_file_key_is_skipped_and_said(val, why):
     r = rule(RD_UPDATE, "sg_goahead_sent")
     key, said, _ = key_for(r, raw(give_goahe="Yes", paper_cost=val, final_cost_2=None))
     assert key is None and said.startswith(why)
-    if "files" not in why:
-        assert repr(val)[:40] in said                                    # the table shows the value it saw
+    assert repr(val)[:40] in said                                    # the table shows the value it saw
 
 
 def test_backfill_missing_source_or_trigger_field_is_empty_not_skipped():
@@ -655,7 +655,7 @@ def test_backfill_counts_shapes_and_suggests_a_safe_old_shape_record(allowlist):
                     ("R3", {"project_co": "P3", "rm_norms_f": [[REF1]]}))
     code, out = bf(fake, allowlist, app="rd")
     assert code == EXIT_OK
-    assert "    sg_norms_email_sent            1          2      0" in out
+    assert "    sg_norms_email_sent            1          2           0      0" in out
     assert ("First live step: backfill-flags --app rd --record <one of the records below> --live, then one UI edit "
             "on that record and check the workflow log shows no step fired, before --all-records --live.") in out
     assert "  candidate: P2        R2            old-shape key: sg_norms_email_sent" in out
@@ -666,7 +666,7 @@ def test_backfill_counts_shapes_and_suggests_a_safe_old_shape_record(allowlist):
 def test_backfill_no_safe_old_shape_record_is_said(allowlist):
     fake = rd_world(("R1", {"project_co": "P1", "rm_norms_f": [[OLD1]], "$st": "RMC Approved"}))
     code, out = bf(fake, allowlist, app="rd")
-    assert "no old-shape record runs none of the side-effect branches" in out
+    assert "candidate: none (no old-shape record without a multi-file key runs none of the side-effect" in out
 
 
 def test_backfill_no_old_shape_no_footer(allowlist):
@@ -721,13 +721,13 @@ def test_backfill_rd_summary_status_breakdown_and_multi_file_list(allowlist):
     fake = rd_world(("R1", {"project_co": "P1", "rm_norms_f": [[REF1]], "$st": "RMC Approved"}),
                     ("R2", {"project_co": "P2", "rm_norms_f": [[REF1]], "$st": "RMC Approved"}),
                     ("R3", {"project_co": "P3", "rm_norms_f": [[REF1]], "$st": "Draft"}),
-                    ("R4", {"project_co": "P4", "rm_norms_f": [[REF1, REF2]]}))
+                    ("R4", {"project_co": "P4", "rm_norms_f": [[REF1, REF2]], "$st": "Draft"}))
     code, out = bf(fake, allowlist, app="rd")
     assert code == EXIT_OK and len(fake.calls) == 1
     assert "submission status ({$status}) read from: status" in out
-    assert "submission status of records that get flags (all records): RMC Approved 2, Draft 1" in out
+    assert "submission status of records that get flags (all records): Draft 2, RMC Approved 2" in out
     assert "approval_1    1 / 2" in out
-    assert "  skipped: more than one file (1 flag(s))" in out
+    assert '  multi-file keys: 1 flag(s), inner strings joined with "||"' in out
     assert "    sg_norms_email_sent    P4        R4            2" in out
 
 

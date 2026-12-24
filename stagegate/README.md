@@ -181,12 +181,14 @@ python -m stagegate backfill-flags --profile crams --app labscale --all-records 
   refused when the estimate for the chosen scope exceeds `--max-calls` (300).
 - Keys: file / signature = "v" + the file item exactly as the API returns it (the inner string of the list inside a
   list), when it matches `COV<digits>-<app code>-[<timestamp>-]<id>/<name>`; two-file keys (pd_docs_sent,
-  sg_goahead_sent) join both, an empty file adds ""; date = "v" + YYYY-MM-DD; Project Query = "Yes". Skipped and named
-  in the table: more than one file, a "%" in the name, any other shape. A flag holding "v[object Object]" is
-  overwritten; any other value is left as it is.
+  sg_goahead_sent) join both, an empty file adds ""; a field with several files gives its inner strings joined with
+  "||" (V5.2, confirmed 24 Dec); date = "v" + YYYY-MM-DD; Project Query = "Yes". Skipped and named in the table: a "%" in any file name,
+  any other shape. A flag holding "v[object Object]" is overwritten; any other value is left as it is.
 - New-shape keys (with the timestamp) are confirmed on O459E7; old-shape keys (no timestamp, other app codes) are
   counted apart and stay unconfirmed until go-live. When any exist, the footer lists up to 3 old-shape records that
-  run no side-effect branch, as candidates for a one-record live check before `--all-records --live`.
+  run no side-effect branch (and have no multi-file key), as candidates for a one-record live check before
+  `--all-records --live`. Multi-file keys are counted as "multi-file" and listed; the footer adds the
+  first multi-file record that runs no side-effect branch as a "multi-file candidate".
 - R&D records with give_goahe = Yes and status "RMC Rejected" are skipped whole: "go-ahead would re-fire (RMC Rejected)".
 - Side effects: every edit also runs the app's existing edit branches; the table lists them per record (`runs:`) and
   the summary counts them. `--live` is refused while a record in scope would run R&D Update approval_1 (status = RMC
@@ -194,6 +196,27 @@ python -m stagegate backfill-flags --profile crams --app labscale --all-records 
   `--branches-off` confirms those steps are switched off in the Clappia designer. Lab Scale if_5 (sample_dis_1 filled)
   is listed only.
 - Run `--live` only after the app's v2 is live: the edits trigger the edit workflows.
+
+## V5.2 (24 Dec)
+
+Field facts read in the Clappia designer (v2 versions; Checklist is live):
+- Checklist `evidence_url` is a text field with Validation = Url. The script writes only the Clappia link of the source
+  record (`https://covvalent.clappia.com/app/<APP_ID>/submissions/<submissionId>`); the evidence summary (files,
+  batches, yields) stays in the status output. The writer refuses any other value.
+- The live Checklist edit workflow emails Finance once on L-7 ticked = Yes with finance_sent empty: the script never
+  ticks L-7 (evidence link only). `CHECKLIST_EDITS_LIVE` stays false until the go-live window. "Must close before" has
+  "Before pilot start".
+- Process Design: P-4 ready when `pdr_status` = "Approved" (options Draft / In review / Approved; pdr_rd_sign,
+  pdr_pe_sign, pdr_approved_date listed). P-5 manual: pdr_review_rounds and pdr_open_comments shown in status only.
+  P-3 manual (B8). GATE-2 ready when tech_trans_1, closure_re, close_pe_sign and close_rd_sign are all filled; "EM
+  sign-off not captured in Clappia". P-4, P-9 and GATE-2 are Critical: evidence only.
+- Sourcing Readiness: rm_stage matched exactly ("Lab sample" / "Pilot" / "Commercial"; any other value is counted as
+  "unknown stage"); a line passes with rm_coa_status "Pass" and rm_qc_sign signed; sr_ready_* are "No" / "Yes".
+- 4. Pilot: P-9 = batches over all Pilot records (batch_yield, batch_recovery, batch_coa: "N batch(es), yield min-max
+  (spread), recovery min-max, CoA k/N present", fewer than 3 flagged); the link is the first record with batch rows.
+- Project Tracker: dev_type "Development" / "Familiarization", sg_g3_ready "No" / "Yes", sg_chemist_baseline text.
+- Backfill: several files in one field give "v" + the inner strings joined with "||" (confirmed 24 Dec on R&D v2,
+  record ZCC64374687; "," and "&" inside a file name stay as they are).
 
 ## Read-after-write check (V3.3)
 

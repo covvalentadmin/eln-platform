@@ -49,7 +49,8 @@ from stagegate.inject import (EXIT_ERRORS, EXIT_OK, EXIT_REFUSED, TEST_PREFIX, g
 from stagegate.pilot import entry_violations, refuse
 from stagegate.profiles import (CHECKLIST, CHEMIST_BASELINE, CLEARED_BY_GATE, DEV_TYPE, DEV_TYPES, G3_READY,
                                 GATE_LABELS, LAB_SCALE, LABEL_GATES, LS_KEY, LS_L8, LS_LOOKUP, LS_OWNERSHIP, LS_REFIRE,
-                                LS_SEND_TO_SUPPLY, MULTI_SELECT, PD_KEY, PILOT, PILOT_KEY, PILOT_STARTED, PQ_DEV_FAM, PQ_KEY,
+                                LS_SEND_TO_SUPPLY, MULTI_SELECT, NEVER_TICK, PD_KEY, PILOT, PILOT_KEY, PILOT_STARTED,
+                                PQ_DEV_FAM, PQ_KEY,
                                 PROCESS_DESIGN, PROJECT_QUERY, PROJECT_TRACKER, PT_CHARTER_FIELDS, PT_CLEARED,
                                 PT_GATE, PT_BLOCKERS, PT_KEY, PT_KEY_FALLBACK, PT_MARKER, PT_RISK_FIELDS,
                                 PT_ROLE_FIELDS, PT_SEND, PT_SWITCH, RD_KEY, RD_STATUS_TEXT, RD_UPDATE,
@@ -589,7 +590,7 @@ def status_project(reads, client, pc: str, gate: Optional[str], dry_run: bool, n
     print(f"  checkpoint: {checkpoint}", file=out)
     for item_id, c in closures.items():
         print(f"  evidence {item_id}: " + ("closed by source; " if c.closed else "manual; " if c.manual else "open; ")
-              + (c.evidence or "-"), file=out)
+              + (c.evidence or "-") + (f"; link {c.url}" if c.url else ""), file=out)
     for r in st.rd:
         s = fields.record_status(r)[0] or ""          # the submission status, not a form field (V5.1)
         if s in RD_STATUS_TEXT:   # E3
@@ -715,14 +716,17 @@ def apply_closures(records: list, closures: dict) -> list:
 def checklist_edits(st: State, gate: str, closures: dict) -> list:
     """(item_id, raw record, fields) for the auto-evidence edits (ticket #7, G1-09): only on template items; never
     a value a person entered: evidence_url only while empty, ticked only while empty or "No" (Standard items the
-    source closes), never unticked. Critical items get evidence only."""
+    source closes), never unticked. Critical items get evidence only.
+    V5.2: evidence_url is a Url field: only the source record's link is written (the evidence text stays in the
+    status output), and nothing without a link. Items in NEVER_TICK (L-7: the Checklist workflow emails Finance)
+    are never ticked."""
     out = []
     for r in st.records:
         iid = r.get("base_item_id", r.get("item_id"))
         c = closures.get(iid)
         sid = st.sids.get(r.get("idempotency_key", ""))
         if c is None or not sid or r.get("gate") != gate or r.get("source") != "Core template" \
-                or r.get("superseded") == "Yes" or not c.evidence or c.evidence == evidence.NOT_BUILT:
+                or r.get("superseded") == "Yes" or not c.url or c.evidence == evidence.NOT_BUILT:
             continue
         # evidence is never overwritten, so it is written only when final: the source closes a Standard item, or
         # shows a Critical one ready for the approver (P-4 PDR Approved, GATE-2 reports filled, P-9 >= 3 batches).
@@ -732,8 +736,9 @@ def checklist_edits(st: State, gate: str, closures: dict) -> list:
         rec = {"submissionId": sid, "submissionFieldValues": {k: [v] for k, v in r.items()}}
         edit = {}
         if not r.get("evidence_url", "").strip():
-            edit["evidence_url"] = c.evidence
-        if r.get("item_class") == "Standard" and c.closed is True and r.get("ticked", "") in ("", "No"):
+            edit["evidence_url"] = c.url
+        if r.get("item_class") == "Standard" and c.closed is True and r.get("ticked", "") in ("", "No") \
+                and iid not in NEVER_TICK:
             edit["ticked"] = "Yes"
         if edit:
             out.append((iid, rec, edit))
