@@ -367,6 +367,95 @@ def test_review_module_needs_no_pyodbc_or_report_import():
     assert not re.search(r"^import pyodbc", src, re.M)
 
 
+# ── TEMPORARY migrate endpoint (remove with it) ───────────────────────────────
+class MigrateCursor:
+    def __init__(self, log):
+        self.log = log
+        self._last = ""
+
+    def execute(self, sql, *params):
+        self.log.append(("execute", sql))
+        self._last = sql
+        return self
+
+    def fetchone(self):
+        return (1,)
+
+    def fetchall(self):
+        assert "INFORMATION_SCHEMA.COLUMNS" in self._last
+        return [("review_id",), ("project_code",), ("source",)]
+
+
+class MigrateConn:
+    def __init__(self):
+        self.log = []
+
+    def cursor(self):
+        return MigrateCursor(self.log)
+
+    def commit(self):
+        self.log.append(("commit", None))
+
+    def close(self):
+        self.log.append(("close", None))
+
+
+def collapse(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def sql_file_batches():
+    """The IF NOT EXISTS batches of sql/SG_B7_review_log.sql (split on GO; USE and comments dropped)."""
+    text = (ROOT / "sql" / "SG_B7_review_log.sql").read_text(encoding="utf-8")
+    batches = re.split(r"^\s*GO\s*$", text, flags=re.M)
+    out = []
+    for b in batches:
+        code = "\n".join(line for line in b.splitlines() if not line.strip().startswith("--"))
+        if code.strip().startswith("IF NOT EXISTS"):
+            out.append(collapse(code))
+    return out
+
+
+@pytest.fixture
+def migrate(monkeypatch):
+    conn = MigrateConn()
+    monkeypatch.setattr(review, "_get_conn", lambda: conn)
+    app = FastAPI()
+    app.include_router(review.router)
+    return TestClient(app), conn
+
+
+@pytest.mark.parametrize("query", ["", "?confirm=", "?confirm=no", "?confirm=YES", "?confirm=yes%20"])
+def test_migrate_needs_confirm_yes(migrate, query):
+    client, conn = migrate
+    r = client.post("/api/dev/migrate/sg-b7" + query)
+    assert r.status_code == 400 and "confirm=yes" in r.json()["detail"]
+    assert conn.log == []   # no connection used
+
+
+def test_migrate_runs_exactly_the_two_batches_of_the_sql_file(migrate):
+    client, conn = migrate
+    r = client.post("/api/dev/migrate/sg-b7?confirm=yes")
+    assert r.status_code == 200
+    assert r.json() == {"table_exists": True, "index_exists": True,
+                        "columns": ["review_id", "project_code", "source"]}
+    kinds = [k for k, _ in conn.log]
+    assert kinds == ["execute", "execute", "commit", "execute", "execute", "execute", "close"]
+    sent = [collapse(sql) for k, sql in conn.log[:2]]
+    file_batches = sql_file_batches()
+    assert len(file_batches) == 2
+    assert sent == file_batches
+    for sql in sent:
+        assert "USE " not in sql and " GO" not in sql
+
+
+def test_migrate_sql_is_embedded_not_read_from_file():
+    src = (ROOT / "routers" / "review.py").read_text(encoding="utf-8")
+    assert "SG_B7_review_log.sql" in src            # named in the comment only
+    assert "open(" not in src and "read_text" not in src
+    assert "TEMPORARY: remove after the B7 table is created (24 Dec)." in src
+
+
 def test_sql_script_is_idempotent_and_matches_the_ticket():
     sql = (ROOT / "sql" / "SG_B7_review_log.sql").read_text(encoding="utf-8")
     assert "USE ELNAnalytics;" in sql and sql.count("\nGO") >= 3
